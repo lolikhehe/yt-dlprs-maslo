@@ -1,0 +1,149 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use ytdlprs_http::HttpClient;
+
+use crate::error::ExtractError;
+use crate::extractors::{GenericExtractor, YouTubeExtractor};
+use crate::traits::{ExtractOptions, ExtractResult, Extractor, JsChallengeSolver, NoopJsSolver};
+
+pub struct ExtractorRegistry {
+    extractors: Vec<Arc<dyn Extractor>>,
+    host_index: HashMap<&'static str, Vec<usize>>,
+    generic_indices: Vec<usize>,
+    js_solver: Arc<dyn JsChallengeSolver>,
+}
+
+impl Default for ExtractorRegistry {
+    fn default() -> Self {
+        Self::with_default_extractors()
+    }
+}
+
+impl ExtractorRegistry {
+    #[must_use]
+    pub fn new(js_solver: Arc<dyn JsChallengeSolver>) -> Self {
+        Self {
+            extractors: Vec::new(),
+            host_index: HashMap::new(),
+            generic_indices: Vec::new(),
+            js_solver,
+        }
+    }
+
+    #[must_use]
+    pub fn with_default_extractors() -> Self {
+        let mut reg = Self::new(Arc::new(NoopJsSolver));
+        reg.register(Arc::new(YouTubeExtractor::new()));
+        reg.register(Arc::new(GenericExtractor::new()));
+        reg
+    }
+
+    pub fn register(&mut self, extractor: Arc<dyn Extractor>) {
+        let idx = self.extractors.len();
+        let hosts = extractor.hosts();
+        if hosts.is_empty() {
+            self.generic_indices.push(idx);
+        } else {
+            for &host in hosts {
+                self.host_index.entry(host).or_default().push(idx);
+            }
+        }
+        self.extractors.push(extractor);
+    }
+
+    #[must_use]
+    pub fn resolve(&self, url: &Url) -> Option<Arc<dyn Extractor>> {
+        if let Some(host) = url.host_str() {
+            let lower = host.to_ascii_lowercase();
+            let stripped = lower
+                .strip_prefix("www.")
+                .or_else(|| lower.strip_prefix("m."))
+                .unwrap_or(&lower);
+
+            // Exact normalized host lookup (O(1))
+            if let Some(indices) = self.host_index.get(stripped) {
+                for &idx in indices {
+                    let ext = &self.extractors[idx];
+                    if ext.matches(url) {
+                        return Some(Arc::clone(ext));
+                    }
+                }
+            }
+
+            // Walk parent domains (e.g. music.youtube.com -> youtube.com)
+            let mut rest = stripped;
+            while let Some((_, parent)) = rest.split_once('.') {
+                if let Some(indices) = self.host_index.get(parent) {
+                    for &idx in indices {
+                        let ext = &self.extractors[idx];
+                        if ext.matches(url) {
+                            return Some(Arc::clone(ext));
+                        }
+                    }
+                }
+                rest = parent;
+            }
+        }
+
+        // Fallback generic extractors
+        for &idx in &self.generic_indices {
+            let ext = &self.extractors[idx];
+            if ext.matches(url) {
+                return Some(Arc::clone(ext));
+            }
+        }
+
+        None
+    }
+
+    pub async fn extract_url(
+        &self,
+        raw_url: &str,
+        http: &HttpClient,
+        options: &ExtractOptions,
+        cancel: &CancellationToken,
+    ) -> Result<ExtractResult, ExtractError> {
+        let url =
+            Url::parse(raw_url).map_err(|e| ExtractError::InvalidUrl(raw_url.to_owned(), e))?;
+        let extractor = self
+            .resolve(&url)
+            .ok_or_else(|| ExtractError::UnsupportedUrl(raw_url.to_owned()))?;
+        tracing::debug!(extractor = extractor.name(), url = %url, "selected extractor");
+        extractor
+            .extract(&url, http, options, &self.js_solver, cancel)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_youtube_in_o1_and_falls_back_to_generic() {
+        let reg = ExtractorRegistry::with_default_extractors();
+
+        let yt = reg
+            .resolve(&Url::parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap())
+            .unwrap();
+        assert_eq!(yt.name(), "youtube");
+
+        let ytu = reg
+            .resolve(&Url::parse("https://youtu.be/dQw4w9WgXcQ").unwrap())
+            .unwrap();
+        assert_eq!(ytu.name(), "youtube");
+
+        let music = reg
+            .resolve(&Url::parse("https://music.youtube.com/watch?v=dQw4w9WgXcQ").unwrap())
+            .unwrap();
+        assert_eq!(music.name(), "youtube");
+
+        let gen_ext = reg
+            .resolve(&Url::parse("https://example.org/video.mp4").unwrap())
+            .unwrap();
+        assert_eq!(gen_ext.name(), "generic");
+    }
+}

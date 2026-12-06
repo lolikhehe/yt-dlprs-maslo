@@ -1,0 +1,142 @@
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use tokio_util::sync::CancellationToken;
+use ytdlprs_core::manifest::dash::{DashRepresentation, DashSegment, parse_dash_mpd};
+use ytdlprs_http::HttpClient;
+
+use crate::engine::DownloadConfig;
+use crate::error::DownloadError;
+use crate::http::finalize_part_file;
+use crate::progress::{ProgressCallback, ProgressState};
+use crate::segment_pipeline::{SegmentFetchFuture, run_ordered_segment_pipeline};
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_dash(
+    manifest_url: &str,
+    rep_opt: Option<&DashRepresentation>,
+    headers: &BTreeMap<String, String>,
+    dest_path: &Path,
+    part_path: &Path,
+    http: &HttpClient,
+    config: &DownloadConfig,
+    progress_cb: Option<&ProgressCallback>,
+    cancel: &CancellationToken,
+) -> Result<u64, DownloadError> {
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let rep = if let Some(r) = rep_opt {
+        r.clone()
+    } else {
+        let xml = http.get_text(manifest_url, headers, cancel).await?;
+        let mut mpd = parse_dash_mpd(&xml, manifest_url)?;
+        mpd.representations
+            .sort_by_key(|a| std::cmp::Reverse(a.bandwidth.unwrap_or(0)));
+        mpd.representations
+            .into_iter()
+            .next()
+            .ok_or_else(|| DownloadError::Failed("DASH MPD contains no representations".into()))?
+    };
+
+    if rep.segments.is_empty() {
+        return Err(DownloadError::Failed(format!(
+            "DASH representation '{}' has 0 segments",
+            rep.id
+        )));
+    }
+
+    let total_segments = rep.segments.len();
+    let progress = Arc::new(ProgressState::new(
+        dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dash"),
+        None,
+        Some(total_segments),
+    ));
+    progress.emit_started(progress_cb);
+
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(part_path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut total_written = 0_u64;
+
+    if let Some(init_url) = &rep.init_url {
+        let init_bytes = if let Some((start, end)) = rep.init_byte_range {
+            http.get_range_bytes(init_url, start, end, headers, cancel)
+                .await?
+        } else {
+            http.get_bytes(init_url, headers, cancel).await?
+        };
+        writer.write_all(&init_bytes)?;
+        total_written += init_bytes.len() as u64;
+        progress.add_bytes(init_bytes.len() as u64, progress_cb);
+    }
+
+    let segments = Arc::new(rep.segments);
+    let frag_retries = config.fragment_retries;
+
+    let written_segments = run_ordered_segment_pipeline(
+        total_segments,
+        config.concurrent_fragments,
+        &mut writer,
+        &progress,
+        progress_cb,
+        cancel,
+        |idx| -> SegmentFetchFuture {
+            let seg = segments[idx].clone();
+            let http = http.clone();
+            let headers = headers.clone();
+            let cancel = cancel.clone();
+            Box::pin(async move {
+                fetch_dash_segment_with_retries(&seg, &http, &headers, frag_retries, &cancel).await
+            })
+        },
+    )
+    .await?;
+
+    total_written += written_segments;
+    drop(writer);
+
+    finalize_part_file(part_path, dest_path, config.overwrite)?;
+    progress.emit_finished(progress_cb);
+    Ok(total_written)
+}
+
+async fn fetch_dash_segment_with_retries(
+    seg: &DashSegment,
+    http: &HttpClient,
+    headers: &BTreeMap<String, String>,
+    max_retries: u32,
+    cancel: &CancellationToken,
+) -> Result<Bytes, DownloadError> {
+    let mut attempts = 0_u32;
+    loop {
+        let res = if let Some((start, end)) = seg.byte_range {
+            http.get_range_bytes(&seg.url, start, end, headers, cancel)
+                .await
+        } else {
+            http.get_bytes(&seg.url, headers, cancel).await
+        };
+
+        match res {
+            Ok(b) => return Ok(b),
+            Err(e) if e.is_retryable() && attempts < max_retries => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}

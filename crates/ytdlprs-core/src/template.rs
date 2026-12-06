@@ -1,0 +1,378 @@
+use std::path::PathBuf;
+
+use crate::error::CoreError;
+use crate::model::MediaInfo;
+
+#[derive(Debug, Clone)]
+pub struct OutputTemplate {
+    raw: String,
+    tokens: Vec<Token>,
+}
+
+#[derive(Debug, Clone)]
+enum Token {
+    Literal(String),
+    Field {
+        alternatives: Vec<String>,
+        default: Option<String>,
+        spec: FormatSpec,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct FormatSpec {
+    kind: char,
+    zero_pad: usize,
+}
+
+impl OutputTemplate {
+    pub fn parse(template: &str) -> Result<Self, CoreError> {
+        let mut tokens = Vec::new();
+        let bytes = template.as_bytes();
+        let mut i = 0;
+        let mut lit_start = 0;
+
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                    if i > lit_start {
+                        tokens.push(Token::Literal(template[lit_start..i].to_owned()));
+                    }
+                    tokens.push(Token::Literal("%".to_owned()));
+                    i += 2;
+                    lit_start = i;
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    if i > lit_start {
+                        tokens.push(Token::Literal(template[lit_start..i].to_owned()));
+                    }
+                    let close_rel = template[i + 2..].find(')').ok_or_else(|| {
+                        CoreError::InvalidTemplate(format!(
+                            "unclosed '%(' in template '{template}'"
+                        ))
+                    })?;
+                    let expr = &template[i + 2..i + 2 + close_rel];
+                    let after_paren = i + 2 + close_rel + 1;
+                    let (spec, consumed) = parse_format_spec(&template[after_paren..])?;
+
+                    let (fields_part, default) = if let Some((lhs, rhs)) = expr.split_once('|') {
+                        (lhs, Some(rhs.to_owned()))
+                    } else {
+                        (expr, None)
+                    };
+                    let alternatives: Vec<String> = fields_part
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if alternatives.is_empty() {
+                        return Err(CoreError::InvalidTemplate(format!(
+                            "empty field expression in '{template}'"
+                        )));
+                    }
+
+                    tokens.push(Token::Field {
+                        alternatives,
+                        default,
+                        spec,
+                    });
+                    i = after_paren + consumed;
+                    lit_start = i;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        if lit_start < template.len() {
+            tokens.push(Token::Literal(template[lit_start..].to_owned()));
+        }
+
+        Ok(Self {
+            raw: template.to_owned(),
+            tokens,
+        })
+    }
+
+    #[must_use]
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    #[must_use]
+    pub fn render(
+        &self,
+        info: &MediaInfo,
+        ext_override: Option<&str>,
+        restrict_ascii: bool,
+        windows_safe: bool,
+    ) -> PathBuf {
+        let mut raw_out = String::new();
+        for tok in &self.tokens {
+            match tok {
+                Token::Literal(s) => raw_out.push_str(s),
+                Token::Field {
+                    alternatives,
+                    default,
+                    spec,
+                } => {
+                    let value = resolve_alternatives(info, ext_override, alternatives)
+                        .unwrap_or_else(|| default.clone().unwrap_or_else(|| "NA".to_owned()));
+                    let formatted = apply_spec(&value, spec);
+                    let sanitized = sanitize_component(&formatted, restrict_ascii, windows_safe);
+                    raw_out.push_str(&sanitized);
+                }
+            }
+        }
+
+        // Split on path separators and sanitize each component individually
+        let mut path = PathBuf::new();
+        let parts: Vec<&str> = raw_out.split(['/', '\\']).collect();
+        let last_idx = parts.len().saturating_sub(1);
+
+        for (idx, part) in parts.iter().enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            // Preserve Windows drive prefix like "C:" or "."
+            if idx == 0 && (*part == "." || (part.len() == 2 && part.as_bytes()[1] == b':')) {
+                path.push(part);
+                continue;
+            }
+            if *part == ".." {
+                path.push("__");
+                continue;
+            }
+            let clean = if idx == last_idx {
+                sanitize_filename(part, restrict_ascii, windows_safe)
+            } else {
+                sanitize_component(part, restrict_ascii, windows_safe)
+            };
+            if !clean.is_empty() {
+                path.push(clean);
+            }
+        }
+
+        if path.as_os_str().is_empty() {
+            PathBuf::from("output")
+        } else {
+            path
+        }
+    }
+}
+
+fn parse_format_spec(rest: &str) -> Result<(FormatSpec, usize), CoreError> {
+    let mut len = 0;
+    for (idx, ch) in rest.char_indices() {
+        if matches!(ch, 's' | 'd' | 'f') {
+            let num_part = &rest[..idx];
+            let zero_pad = if let Some(stripped) = num_part.strip_prefix('0') {
+                stripped.parse::<usize>().unwrap_or(0)
+            } else {
+                num_part.parse::<usize>().unwrap_or(0)
+            };
+            len = idx + ch.len_utf8();
+            return Ok((FormatSpec { kind: ch, zero_pad }, len));
+        }
+        if !ch.is_ascii_digit() && ch != '.' {
+            break;
+        }
+    }
+    if len == 0 {
+        return Ok((
+            FormatSpec {
+                kind: 's',
+                zero_pad: 0,
+            },
+            0,
+        ));
+    }
+    Err(CoreError::InvalidTemplate(
+        "invalid format specifier".to_owned(),
+    ))
+}
+
+fn resolve_alternatives(
+    info: &MediaInfo,
+    ext_override: Option<&str>,
+    alts: &[String],
+) -> Option<String> {
+    for key in alts {
+        if let Some(val) = lookup_field(info, ext_override, key)
+            && !val.is_empty()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn lookup_field(info: &MediaInfo, ext_override: Option<&str>, key: &str) -> Option<String> {
+    match key {
+        "id" => Some(info.id.clone()),
+        "title" | "fulltitle" => Some(info.title.clone()),
+        "ext" => Some(ext_override.unwrap_or(&info.ext).to_owned()),
+        "extractor" => Some(info.extractor.clone()),
+        "extractor_key" => Some(info.extractor_key.clone()),
+        "uploader" => info.uploader.clone(),
+        "uploader_id" => info.uploader_id.clone(),
+        "channel" => info.channel.clone(),
+        "channel_id" => info.channel_id.clone(),
+        "upload_date" => info.upload_date.clone(),
+        "duration" => info.duration.map(|d| format!("{d:.0}")),
+        "view_count" => info.view_count.map(|v| v.to_string()),
+        "like_count" => info.like_count.map(|v| v.to_string()),
+        "webpage_url" => Some(info.webpage_url.clone()),
+        _ => None,
+    }
+}
+
+fn apply_spec(val: &str, spec: &FormatSpec) -> String {
+    if spec.kind == 'd'
+        && spec.zero_pad > 0
+        && let Ok(n) = val.trim().parse::<i64>()
+    {
+        return format!("{n:0>width$}", width = spec.zero_pad);
+    }
+    val.to_owned()
+}
+
+#[must_use]
+pub fn sanitize_filename(name: &str, restrict_ascii: bool, windows_safe: bool) -> String {
+    let mut cleaned = sanitize_component(name, restrict_ascii, windows_safe);
+
+    // Clamp length while preserving extension
+    if cleaned.chars().count() > 200 {
+        if let Some((stem, ext)) = cleaned.rsplit_once('.')
+            && ext.len() <= 16
+        {
+            let max_stem = 200 - ext.len() - 1;
+            let truncated: String = stem.chars().take(max_stem).collect();
+            cleaned = format!("{truncated}.{ext}");
+        } else {
+            cleaned = cleaned.chars().take(200).collect();
+        }
+    }
+
+    if cleaned.is_empty() {
+        "download".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_component(input: &str, restrict_ascii: bool, windows_safe: bool) -> String {
+    let force_win = windows_safe || cfg!(windows);
+    let mut out = String::with_capacity(input.len());
+
+    for ch in input.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let replaced = match ch {
+            '/' | '\\' | '\0' => '_',
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' if force_win => '_',
+            _ => ch,
+        };
+        if restrict_ascii {
+            if replaced.is_ascii_alphanumeric() || matches!(replaced, '-' | '_' | '.') {
+                out.push(replaced);
+            } else {
+                out.push('_');
+            }
+        } else {
+            out.push(replaced);
+        }
+    }
+
+    if force_win {
+        while out.ends_with(' ') || out.ends_with('.') {
+            out.pop();
+        }
+    }
+
+    let trimmed = out.trim();
+    if trimmed == "." || trimmed == ".." {
+        return "_".to_owned();
+    }
+
+    let mut result = trimmed.to_owned();
+    if force_win && is_windows_reserved(&result) {
+        result = format!("_{result}");
+    }
+    result
+}
+
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn renders_template_with_fallback_and_sanitization() {
+        let info = MediaInfo {
+            id: "abc123".into(),
+            title: "Hello: World? <Test>/File".into(),
+            channel: Some("MyChannel".into()),
+            ext: "mp4".into(),
+            ..Default::default()
+        };
+        let tmpl =
+            OutputTemplate::parse("%(uploader,channel|NA)s - %(title)s [%(id)s].%(ext)s").unwrap();
+        let path = tmpl.render(&info, Some("mkv"), false, true);
+        assert_eq!(
+            path.to_string_lossy(),
+            "MyChannel - Hello_ World_ _Test__File [abc123].mkv"
+        );
+    }
+
+    #[test]
+    fn protects_windows_reserved_names() {
+        assert_eq!(sanitize_filename("CON.mp4", false, true), "_CON.mp4");
+        assert_eq!(sanitize_filename("nul", false, true), "_nul");
+        assert_eq!(sanitize_filename("test...", false, true), "test");
+    }
+
+    proptest! {
+        #[test]
+        fn sanitizer_never_produces_illegal_windows_chars_or_traversal(s in "\\PC*") {
+            let out = sanitize_filename(&s, false, true);
+            assert_ne!(out, "");
+            assert_ne!(out, ".");
+            assert_ne!(out, "..");
+            assert!(!out.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')));
+        }
+    }
+}
