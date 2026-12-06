@@ -7,9 +7,9 @@ use ytdlprs_http::HttpClient;
 
 use crate::error::ExtractError;
 use crate::extractors::{
-    DailymotionExtractor, GenericExtractor, InstagramExtractor, RedditExtractor,
+    BandcampExtractor, DailymotionExtractor, GenericExtractor, InstagramExtractor, RedditExtractor,
     SoundCloudExtractor, TikTokExtractor, TwitchExtractor, TwitterExtractor, VimeoExtractor,
-    YouTubeExtractor,
+    YouTubeExtractor, soundcloud::search_soundcloud, youtube::search_youtube,
 };
 use crate::traits::{ExtractOptions, ExtractResult, Extractor, JsChallengeSolver, NoopJsSolver};
 
@@ -54,6 +54,7 @@ impl ExtractorRegistry {
         reg.register(Arc::new(InstagramExtractor::new()));
         reg.register(Arc::new(TwitterExtractor::new()));
         reg.register(Arc::new(DailymotionExtractor::new()));
+        reg.register(Arc::new(BandcampExtractor::new()));
         reg.register(Arc::new(GenericExtractor::new()));
         reg
     }
@@ -128,6 +129,20 @@ impl ExtractorRegistry {
         options: &ExtractOptions,
         cancel: &CancellationToken,
     ) -> Result<ExtractResult, ExtractError> {
+        if let Some(search) = parse_search_query(raw_url) {
+            tracing::debug!(provider = ?search.kind, limit = search.limit, query = %search.query, "executing search query");
+            return match search.kind {
+                SearchKind::YouTube => {
+                    search_youtube(&search.query, search.limit, raw_url, http, options, cancel)
+                        .await
+                }
+                SearchKind::SoundCloud => {
+                    search_soundcloud(&search.query, search.limit, raw_url, http, options, cancel)
+                        .await
+                }
+            };
+        }
+
         let url =
             Url::parse(raw_url).map_err(|e| ExtractError::InvalidUrl(raw_url.to_owned(), e))?;
         let extractor = self
@@ -138,6 +153,49 @@ impl ExtractorRegistry {
             .extract(&url, http, options, &self.js_solver, cancel)
             .await
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchKind {
+    YouTube,
+    SoundCloud,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchSpec {
+    kind: SearchKind,
+    limit: usize,
+    query: String,
+}
+
+fn parse_search_query(raw: &str) -> Option<SearchSpec> {
+    let trimmed = raw.trim();
+    let (kind, rest) = if let Some(r) = trimmed.strip_prefix("ytsearch") {
+        (SearchKind::YouTube, r)
+    } else if let Some(r) = trimmed.strip_prefix("scsearch") {
+        (SearchKind::SoundCloud, r)
+    } else {
+        let lower = trimmed.get(..8)?.to_ascii_lowercase();
+        if lower == "ytsearch" {
+            (SearchKind::YouTube, &trimmed[8..])
+        } else if lower == "scsearch" {
+            (SearchKind::SoundCloud, &trimmed[8..])
+        } else {
+            return None;
+        }
+    };
+
+    let (count_str, query) = rest.split_once(':')?;
+    let limit = if count_str.is_empty() {
+        1
+    } else {
+        count_str.parse::<usize>().ok()?
+    };
+    Some(SearchSpec {
+        kind,
+        limit: limit.clamp(1, 50),
+        query: query.trim().to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -198,6 +256,14 @@ mod tests {
             ),
             ("https://www.dailymotion.com/video/x8abc12", "dailymotion"),
             ("https://dai.ly/x8abc12", "dailymotion"),
+            (
+                "https://c418.bandcamp.com/track/subwoofer-lullaby",
+                "bandcamp",
+            ),
+            (
+                "https://c418.bandcamp.com/album/minecraft-volume-alpha",
+                "bandcamp",
+            ),
         ];
         for (raw, expected) in cases {
             let ext = reg.resolve(&Url::parse(raw).unwrap()).unwrap();
@@ -217,8 +283,24 @@ mod tests {
                 "instagram",
                 "twitter",
                 "dailymotion",
+                "bandcamp",
                 "generic"
             ]
         );
+    }
+
+    #[test]
+    fn parses_ytsearch_and_scsearch_prefixes() {
+        let yt = parse_search_query("ytsearch5:never gonna give you up").unwrap();
+        assert_eq!(yt.kind, SearchKind::YouTube);
+        assert_eq!(yt.limit, 5);
+        assert_eq!(yt.query, "never gonna give you up");
+
+        let sc = parse_search_query("scsearch:flickermood").unwrap();
+        assert_eq!(sc.kind, SearchKind::SoundCloud);
+        assert_eq!(sc.limit, 1);
+        assert_eq!(sc.query, "flickermood");
+
+        assert!(parse_search_query("https://www.youtube.com/watch?v=dQw4w9WgXcQ").is_none());
     }
 }

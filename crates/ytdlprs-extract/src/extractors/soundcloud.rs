@@ -63,23 +63,136 @@ impl Extractor for SoundCloudExtractor {
                     message: format!("could not locate SoundCloud hydration data on '{url}'"),
                 })?;
 
-            let client_id = extract_client_id(&html);
+            let mut client_id = extract_client_id(&html);
+            if client_id.is_none() {
+                client_id = discover_client_id_from_html_scripts(
+                    &html,
+                    http,
+                    &options.extra_headers,
+                    cancel,
+                    false,
+                )
+                .await;
+            }
             let mut result = parse_sc_hydration(url.as_str(), &hydration, &options.extra_headers)?;
 
             if let ExtractResult::Video(ref mut info) = result {
                 resolve_transcoding_endpoints(
                     info,
                     client_id.as_deref(),
+                    Some(&html),
                     http,
                     &options.extra_headers,
                     cancel,
                 )
-                .await;
+                .await?;
             }
 
             Ok(result)
         })
     }
+}
+
+pub async fn search_soundcloud(
+    query: &str,
+    limit: usize,
+    raw_spec: &str,
+    http: &HttpClient,
+    options: &ExtractOptions,
+    cancel: &CancellationToken,
+) -> Result<ExtractResult, ExtractError> {
+    let trimmed = query.trim();
+    let cap = limit.clamp(1, 50);
+    if trimmed.is_empty() {
+        return Ok(ExtractResult::Playlist(Box::new(PlaylistInfo {
+            id: raw_spec.to_owned(),
+            extractor: "soundcloud:search".into(),
+            extractor_key: "SoundcloudSearch".into(),
+            title: String::new(),
+            uploader: None,
+            webpage_url: raw_spec.to_owned(),
+            playlist_count: Some(0),
+            entries: Vec::new(),
+        })));
+    }
+
+    let cid = discover_soundcloud_client_id(http, &options.extra_headers, cancel)
+        .await
+        .ok_or_else(|| ExtractError::ExtractionFailed {
+            extractor: "soundcloud",
+            message: "could not discover SoundCloud client_id for search".into(),
+        })?;
+    let limit_str = cap.to_string();
+    let search_url = Url::parse_with_params(
+        "https://api-v2.soundcloud.com/search/tracks",
+        &[
+            ("q", trimmed),
+            ("limit", limit_str.as_str()),
+            ("client_id", cid.as_str()),
+        ],
+    )
+    .map_err(|e| ExtractError::ExtractionFailed {
+        extractor: "soundcloud",
+        message: e.to_string(),
+    })?;
+
+    let root: Value = http
+        .get_json(search_url.as_str(), &options.extra_headers, cancel)
+        .await?;
+    let mut entries = Vec::new();
+    if let Some(items) = root.get("collection").and_then(Value::as_array) {
+        for tr in items.iter().take(cap) {
+            let Some(tid) = tr.get("id").and_then(Value::as_u64).map(|n| n.to_string()) else {
+                continue;
+            };
+            let Some(turl) = tr.get("permalink_url").and_then(Value::as_str) else {
+                continue;
+            };
+            let track_title = tr.get("title").and_then(Value::as_str).map(str::to_owned);
+            let track_dur = tr
+                .get("duration")
+                .and_then(Value::as_f64)
+                .map(|ms| ms / 1000.0);
+            let uploader = tr
+                .pointer("/user/username")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let thumb = tr
+                .get("artwork_url")
+                .and_then(Value::as_str)
+                .map(|a| a.replace("-large.", "-t500x500."));
+            let genres = tr
+                .get("genre")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(|g| vec![g.to_owned()]);
+            entries.push(PlaylistEntry {
+                id: tid,
+                title: track_title,
+                url: turl.to_owned(),
+                duration: track_dur,
+                webpage_url: Some(turl.to_owned()),
+                uploader: uploader.clone(),
+                artist: uploader,
+                thumbnail: thumb,
+                genres,
+                ..Default::default()
+            });
+        }
+    }
+
+    let count = entries.len();
+    Ok(ExtractResult::Playlist(Box::new(PlaylistInfo {
+        id: raw_spec.to_owned(),
+        extractor: "soundcloud:search".into(),
+        extractor_key: "SoundcloudSearch".into(),
+        title: trimmed.to_owned(),
+        uploader: None,
+        webpage_url: raw_spec.to_owned(),
+        playlist_count: Some(count),
+        entries,
+    })))
 }
 
 #[must_use]
@@ -99,42 +212,150 @@ pub fn extract_sc_hydration(html: &str) -> Option<Value> {
     None
 }
 
-fn extract_client_id(html: &str) -> Option<String> {
+fn cached_client_id_lock() -> &'static tokio::sync::RwLock<Option<String>> {
+    static CACHE: OnceLock<tokio::sync::RwLock<Option<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+fn extract_client_id(text: &str) -> Option<String> {
     static CLIENT_ID_RE: OnceLock<Regex> = OnceLock::new();
     let re = CLIENT_ID_RE.get_or_init(|| {
-        Regex::new(r"client_id=([A-Za-z0-9]{20,40})").expect("valid client_id regex")
+        Regex::new(r#"(?:client_id\s*[:=]\s*["']|client_id=)([A-Za-z0-9]{20,40})"#)
+            .expect("valid client_id regex")
     });
-    re.captures(html)
+    re.captures(text)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_owned())
 }
 
-async fn resolve_transcoding_endpoints(
-    info: &mut MediaInfo,
-    client_id: Option<&str>,
+fn extract_asset_script_urls(html: &str) -> Vec<String> {
+    static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SCRIPT_RE.get_or_init(|| {
+        Regex::new(r#"src=["'](https://a-v2\.sndcdn\.com/assets/[^"']+\.js)["']"#)
+            .expect("valid script regex")
+    });
+    re.captures_iter(html)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        .collect()
+}
+
+pub(crate) async fn discover_soundcloud_client_id(
     http: &HttpClient,
     headers: &BTreeMap<String, String>,
     cancel: &CancellationToken,
-) {
+) -> Option<String> {
+    {
+        let guard = cached_client_id_lock().read().await;
+        if let Some(cid) = guard.as_ref() {
+            return Some(cid.clone());
+        }
+    }
+    let html = http
+        .get_text("https://soundcloud.com/discover", headers, cancel)
+        .await
+        .ok()?;
+    if let Some(cid) = extract_client_id(&html) {
+        let mut guard = cached_client_id_lock().write().await;
+        *guard = Some(cid.clone());
+        return Some(cid);
+    }
+    discover_client_id_from_html_scripts(&html, http, headers, cancel, true).await
+}
+
+async fn discover_client_id_from_html_scripts(
+    html: &str,
+    http: &HttpClient,
+    headers: &BTreeMap<String, String>,
+    cancel: &CancellationToken,
+    force_refresh: bool,
+) -> Option<String> {
+    if !force_refresh {
+        let guard = cached_client_id_lock().read().await;
+        if let Some(cid) = guard.as_ref() {
+            return Some(cid.clone());
+        }
+    }
+
+    let scripts = extract_asset_script_urls(html);
+    for script_url in scripts.into_iter().rev().take(8) {
+        if let Ok(js) = http.get_text(&script_url, headers, cancel).await
+            && let Some(cid) = extract_client_id(&js)
+        {
+            let mut guard = cached_client_id_lock().write().await;
+            *guard = Some(cid.clone());
+            return Some(cid);
+        }
+    }
+    None
+}
+
+async fn resolve_transcoding_endpoints(
+    info: &mut MediaInfo,
+    initial_client_id: Option<&str>,
+    html_opt: Option<&str>,
+    http: &HttpClient,
+    headers: &BTreeMap<String, String>,
+    cancel: &CancellationToken,
+) -> Result<(), ExtractError> {
+    let mut active_cid = initial_client_id.map(str::to_owned);
+    let mut refreshed = false;
+
     for fmt in &mut info.formats {
         if !fmt.url.contains("api-v2.soundcloud.com/media/") {
             continue;
         }
-        let query_url = if let Some(cid) = client_id {
-            let sep = if fmt.url.contains('?') { '&' } else { '?' };
-            format!("{}{sep}client_id={cid}", fmt.url)
-        } else {
-            fmt.url.clone()
-        };
-        if let Ok(resp) = http.get_json::<Value>(&query_url, headers, cancel).await
-            && let Some(resolved) = resp.get("url").and_then(Value::as_str)
-        {
-            resolved.clone_into(&mut fmt.url);
-            if fmt.protocol == Protocol::Hls {
-                fmt.manifest_url = Some(resolved.to_owned());
+        let mut resolved_ok = false;
+        for attempt in 0..2 {
+            let query_url = if let Some(cid) = active_cid.as_deref() {
+                let sep = if fmt.url.contains('?') { '&' } else { '?' };
+                format!("{}{sep}client_id={cid}", fmt.url)
+            } else {
+                fmt.url.clone()
+            };
+            match http.get_json::<Value>(&query_url, headers, cancel).await {
+                Ok(resp) => {
+                    if let Some(resolved) = resp.get("url").and_then(Value::as_str) {
+                        resolved.clone_into(&mut fmt.url);
+                        if fmt.protocol == Protocol::Hls {
+                            fmt.manifest_url = Some(resolved.to_owned());
+                        }
+                        resolved_ok = true;
+                        break;
+                    }
+                }
+                Err(err) if attempt == 0 && !refreshed => {
+                    tracing::debug!(error = %err, "SoundCloud transcoding request failed, refreshing client_id");
+                    refreshed = true;
+                    if let Some(html) = html_opt
+                        && let Some(new_cid) =
+                            discover_client_id_from_html_scripts(html, http, headers, cancel, true)
+                                .await
+                    {
+                        active_cid = Some(new_cid);
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "SoundCloud transcoding request failed");
+                }
             }
+            break;
         }
+        let _ = resolved_ok;
     }
+
+    if info
+        .formats
+        .iter()
+        .all(|f| f.url.contains("api-v2.soundcloud.com/media/"))
+    {
+        return Err(ExtractError::ExtractionFailed {
+            extractor: "soundcloud",
+            message: "failed to resolve SoundCloud stream URLs (HTTP 401/missing client_id)".into(),
+        });
+    }
+
+    Ok(())
 }
 
 pub fn parse_sc_hydration(
@@ -304,18 +525,30 @@ fn parse_sound_object(
     let primary_ext = formats
         .first()
         .map_or_else(|| "mp3".to_owned(), |f| f.ext.clone());
+    let genre = data
+        .get("genre")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(|g| vec![g.to_owned()]);
+    let top_thumb = thumbnails.first().map(|t| t.url.clone());
 
     Ok(MediaInfo {
         id,
         extractor: "soundcloud".into(),
         extractor_key: "Soundcloud".into(),
-        title,
+        title: title.clone(),
+        track: Some(title),
+        artist: uploader.clone(),
+        creator: uploader.clone(),
+        genres: genre,
         description,
         uploader,
         uploader_id,
         duration,
         view_count,
         like_count,
+        thumbnail: top_thumb,
         webpage_url,
         original_url: original_url.to_owned(),
         ext: primary_ext,
@@ -369,10 +602,16 @@ fn parse_playlist_object(original_url: &str, data: &Value) -> PlaylistInfo {
                 title: track_title,
                 url: turl.to_owned(),
                 duration: track_dur,
+                webpage_url: Some(turl.to_owned()),
+                uploader: uploader.clone(),
+                artist: uploader.clone(),
+                album: Some(title.clone()),
+                ..Default::default()
             });
         }
     }
 
+    let playlist_count = Some(entries.len());
     PlaylistInfo {
         id,
         extractor: "soundcloud".into(),
@@ -380,6 +619,7 @@ fn parse_playlist_object(original_url: &str, data: &Value) -> PlaylistInfo {
         title,
         uploader,
         webpage_url,
+        playlist_count,
         entries,
     }
 }
@@ -482,5 +722,22 @@ mod tests {
             }
             ExtractResult::Video(_) => panic!("expected Playlist"),
         }
+    }
+
+    #[test]
+    fn extracts_client_id_from_js_bundle_and_html_scripts() {
+        let html =
+            r#"<script crossorigin src="https://a-v2.sndcdn.com/assets/55-8b11a541.js"></script>"#;
+        let scripts = extract_asset_script_urls(html);
+        assert_eq!(
+            scripts,
+            vec!["https://a-v2.sndcdn.com/assets/55-8b11a541.js"]
+        );
+
+        let js = r#"var foo={client_id:"EIaYzZALUWVfppZ7Y5MXb70vtNM4b2D3"};"#;
+        assert_eq!(
+            extract_client_id(js).as_deref(),
+            Some("EIaYzZALUWVfppZ7Y5MXb70vtNM4b2D3")
+        );
     }
 }

@@ -1,3 +1,4 @@
+pub mod bandcamp;
 pub mod dailymotion;
 pub mod generic;
 pub mod instagram;
@@ -10,6 +11,7 @@ pub mod twitter;
 pub mod vimeo;
 pub mod youtube;
 
+pub use bandcamp::BandcampExtractor;
 pub use dailymotion::DailymotionExtractor;
 pub use generic::GenericExtractor;
 pub use instagram::InstagramExtractor;

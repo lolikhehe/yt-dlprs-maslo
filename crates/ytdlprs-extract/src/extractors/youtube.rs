@@ -48,6 +48,18 @@ const CLIENT_SPECS: &[InnerTubeClientSpec] = &[
         android_sdk: Some(32),
     },
     InnerTubeClientSpec {
+        key: "android",
+        client_name: "ANDROID",
+        client_version: "20.10.38",
+        client_id: "3",
+        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+        device_make: None,
+        device_model: None,
+        os_name: Some("Android"),
+        os_version: Some("11"),
+        android_sdk: Some(30),
+    },
+    InnerTubeClientSpec {
         key: "ios",
         client_name: "IOS",
         client_version: "21.26.4",
@@ -58,18 +70,6 @@ const CLIENT_SPECS: &[InnerTubeClientSpec] = &[
         os_name: Some("iPhone"),
         os_version: Some("18.3.2.22D82"),
         android_sdk: None,
-    },
-    InnerTubeClientSpec {
-        key: "android",
-        client_name: "ANDROID",
-        client_version: "21.26.364",
-        client_id: "3",
-        user_agent: "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
-        device_make: None,
-        device_model: None,
-        os_name: Some("Android"),
-        os_version: Some("11"),
-        android_sdk: Some(30),
     },
     InnerTubeClientSpec {
         key: "tv",
@@ -189,19 +189,32 @@ impl Extractor for YouTubeExtractor {
                             Some(spec.user_agent),
                         ) {
                             Ok((mut info, ciphers)) => {
+                                let solve_n_param = matches!(spec.key, "web" | "tv");
                                 resolve_js_challenges(
-                                    &mut info, &ciphers, None, http, options, js_solver, cancel,
+                                    &mut info,
+                                    &ciphers,
+                                    None,
+                                    solve_n_param,
+                                    http,
+                                    options,
+                                    js_solver,
+                                    cancel,
                                 )
                                 .await;
                                 expand_manifests(&mut info, http, options, cancel).await;
-                                if info
+                                let has_usable = info
                                     .formats
                                     .iter()
-                                    .any(|f| !f.needs_decipher && !f.url.is_empty())
-                                {
+                                    .any(|f| !f.needs_decipher && !f.url.is_empty());
+                                let has_adaptive = info.formats.iter().any(|f| {
+                                    !f.needs_decipher
+                                        && !f.url.is_empty()
+                                        && (f.is_audio_only() || f.is_video_only())
+                                });
+                                if has_adaptive {
                                     return Ok(ExtractResult::Video(Box::new(info)));
                                 }
-                                if best_info.is_none() {
+                                if has_usable && best_info.is_none() {
                                     best_info = Some(info);
                                 }
                             }
@@ -238,6 +251,7 @@ impl Extractor for YouTubeExtractor {
                     &mut info,
                     &ciphers,
                     player_js.as_deref(),
+                    true,
                     http,
                     options,
                     js_solver,
@@ -605,12 +619,17 @@ pub fn parse_player_response(
         }
     }
 
+    let top_thumb = thumbnails.last().map(|t| t.url.clone());
+
     Ok((
         MediaInfo {
             id: video_id.to_owned(),
             extractor: "youtube".into(),
             extractor_key: "Youtube".into(),
-            title,
+            title: title.clone(),
+            track: Some(title),
+            artist: uploader.clone(),
+            creator: uploader.clone(),
             description,
             uploader: uploader.clone(),
             uploader_id: channel_id.clone(),
@@ -620,6 +639,7 @@ pub fn parse_player_response(
             upload_date,
             view_count,
             like_count: None,
+            thumbnail: top_thumb,
             webpage_url: format!("https://www.youtube.com/watch?v={video_id}"),
             original_url: original_url.to_owned(),
             is_live,
@@ -629,6 +649,7 @@ pub fn parse_player_response(
             subtitles,
             chapters: Vec::new(),
             http_headers,
+            ..Default::default()
         },
         pending_ciphers,
     ))
@@ -722,19 +743,22 @@ fn extract_cipher_base_url(cipher: &str) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_js_challenges(
     info: &mut MediaInfo,
     ciphers: &[(usize, String)],
     initial_player_js: Option<&str>,
+    solve_n_param: bool,
     http: &HttpClient,
     options: &ExtractOptions,
     js_solver: &Arc<dyn JsChallengeSolver>,
     cancel: &CancellationToken,
 ) {
-    let has_n_params = info
-        .formats
-        .iter()
-        .any(|f| !f.needs_decipher && extract_n_query_param(&f.url).is_some());
+    let has_n_params = solve_n_param
+        && info
+            .formats
+            .iter()
+            .any(|f| !f.needs_decipher && extract_n_query_param(&f.url).is_some());
     if ciphers.is_empty() && !has_n_params {
         return;
     }
@@ -783,17 +807,19 @@ async fn resolve_js_challenges(
         }
     }
 
-    for fmt in &mut info.formats {
-        if fmt.needs_decipher {
-            continue;
-        }
-        if let Some(n_val) = extract_n_query_param(&fmt.url)
-            && let Some(solved) = js_solver
-                .decipher_n_param(player_url, &n_val, http, cancel)
-                .await
-            && solved != n_val
-        {
-            fmt.url = replace_query_param(&fmt.url, "n", &solved);
+    if solve_n_param {
+        for fmt in &mut info.formats {
+            if fmt.needs_decipher {
+                continue;
+            }
+            if let Some(n_val) = extract_n_query_param(&fmt.url)
+                && let Some(solved) = js_solver
+                    .decipher_n_param(player_url, &n_val, http, cancel)
+                    .await
+                && solved != n_val
+            {
+                fmt.url = replace_query_param(&fmt.url, "n", &solved);
+            }
         }
     }
 }
@@ -943,6 +969,7 @@ pub fn parse_playlist_browse_response(
     let mut entries = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     collect_playlist_renderers(root, &mut entries, &mut seen_ids);
+    let playlist_count = Some(entries.len());
 
     PlaylistInfo {
         id: list_id.to_owned(),
@@ -951,6 +978,7 @@ pub fn parse_playlist_browse_response(
         title,
         uploader,
         webpage_url: original_url.to_owned(),
+        playlist_count,
         entries,
     }
 }
@@ -967,7 +995,9 @@ fn collect_playlist_renderers(
             }
         }
         Value::Object(map) => {
-            if let Some(renderer) = map.get("playlistVideoRenderer")
+            if let Some(renderer) = map
+                .get("playlistVideoRenderer")
+                .or_else(|| map.get("playlistPanelVideoRenderer"))
                 && let Some(vid) = renderer.get("videoId").and_then(Value::as_str)
                 && seen_ids.insert(vid.to_owned())
             {
@@ -979,21 +1009,299 @@ fn collect_playlist_renderers(
                 let duration = renderer
                     .get("lengthSeconds")
                     .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<f64>().ok());
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| {
+                        renderer
+                            .pointer("/lengthText/simpleText")
+                            .and_then(Value::as_str)
+                            .and_then(parse_duration_text)
+                    });
+                let uploader = renderer
+                    .pointer("/shortBylineText/runs/0/text")
+                    .or_else(|| renderer.pointer("/longBylineText/runs/0/text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let watch_url = format!("https://www.youtube.com/watch?v={vid}");
+                let thumb = format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
                 entries.push(PlaylistEntry {
                     id: vid.to_owned(),
                     title,
-                    url: format!("https://www.youtube.com/watch?v={vid}"),
+                    url: watch_url.clone(),
                     duration,
+                    webpage_url: Some(watch_url),
+                    uploader: uploader.clone(),
+                    channel: uploader,
+                    thumbnail: Some(thumb),
+                    ..Default::default()
                 });
                 return;
             }
+
+            if let Some(lockup) = map.get("lockupViewModel")
+                && let Some(entry) = parse_lockup_video_entry(lockup, seen_ids)
+            {
+                entries.push(entry);
+                return;
+            }
+
             for child in map.values() {
                 collect_playlist_renderers(child, entries, seen_ids);
             }
         }
         _ => {}
     }
+}
+
+fn parse_lockup_video_entry(
+    lockup: &Value,
+    seen_ids: &mut std::collections::HashSet<String>,
+) -> Option<PlaylistEntry> {
+    let content_type = lockup.get("contentType").and_then(Value::as_str);
+    if let Some(ct) = content_type
+        && ct != "LOCKUP_CONTENT_TYPE_VIDEO"
+    {
+        return None;
+    }
+
+    let vid = lockup
+        .get("contentId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            lockup
+                .pointer(
+                    "/rendererContext/commandContext/onTap/innertubeCommand/watchEndpoint/videoId",
+                )
+                .and_then(Value::as_str)
+        })
+        .and_then(validate_video_id)?;
+
+    if !seen_ids.insert(vid.clone()) {
+        return None;
+    }
+
+    let title = lockup
+        .pointer("/metadata/lockupMetadataViewModel/title/content")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let uploader = lockup
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/content")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let duration = extract_lockup_duration(lockup);
+    let thumb = lockup
+        .pointer("/contentImage/thumbnailViewModel/image/sources")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|s| s.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")));
+
+    let watch_url = format!("https://www.youtube.com/watch?v={vid}");
+    Some(PlaylistEntry {
+        id: vid,
+        title,
+        url: watch_url.clone(),
+        duration,
+        webpage_url: Some(watch_url),
+        uploader: uploader.clone(),
+        channel: uploader,
+        thumbnail: thumb,
+        ..Default::default()
+    })
+}
+
+fn extract_lockup_duration(lockup: &Value) -> Option<f64> {
+    let overlays = lockup
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(Value::as_array)?;
+    for ov in overlays {
+        if let Some(badges) = ov
+            .pointer("/thumbnailBottomOverlayViewModel/badges")
+            .and_then(Value::as_array)
+        {
+            for badge in badges {
+                if let Some(txt) = badge
+                    .pointer("/thumbnailBadgeViewModel/text")
+                    .and_then(Value::as_str)
+                    && let Some(secs) = parse_duration_text(txt)
+                {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub async fn search_youtube(
+    query: &str,
+    limit: usize,
+    raw_spec: &str,
+    http: &HttpClient,
+    options: &ExtractOptions,
+    cancel: &CancellationToken,
+) -> Result<ExtractResult, ExtractError> {
+    let trimmed = query.trim();
+    let cap = limit.clamp(1, 50);
+    if trimmed.is_empty() {
+        return Ok(ExtractResult::Playlist(Box::new(PlaylistInfo {
+            id: raw_spec.to_owned(),
+            extractor: "youtube:search".into(),
+            extractor_key: "YoutubeSearch".into(),
+            title: String::new(),
+            uploader: None,
+            webpage_url: raw_spec.to_owned(),
+            playlist_count: Some(0),
+            entries: Vec::new(),
+        })));
+    }
+
+    let body = json!({
+        "query": trimmed,
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250310.00.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+    let mut headers = options.extra_headers.clone();
+    headers.insert("X-YouTube-Client-Name".into(), "1".into());
+    headers.insert("X-YouTube-Client-Version".into(), "2.20250310.00.00".into());
+    headers.insert("Origin".into(), "https://www.youtube.com".into());
+
+    let root: Value = http
+        .post_json(
+            "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+            &body,
+            &headers,
+            cancel,
+        )
+        .await?;
+
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    collect_search_renderers(&root, &mut entries, &mut seen, cap);
+    let count = entries.len();
+
+    Ok(ExtractResult::Playlist(Box::new(PlaylistInfo {
+        id: raw_spec.to_owned(),
+        extractor: "youtube:search".into(),
+        extractor_key: "YoutubeSearch".into(),
+        title: trimmed.to_owned(),
+        uploader: None,
+        webpage_url: raw_spec.to_owned(),
+        playlist_count: Some(count),
+        entries,
+    })))
+}
+
+fn collect_search_renderers(
+    val: &Value,
+    entries: &mut Vec<PlaylistEntry>,
+    seen: &mut std::collections::HashSet<String>,
+    limit: usize,
+) {
+    if entries.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                if entries.len() >= limit {
+                    break;
+                }
+                collect_search_renderers(item, entries, seen, limit);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer")
+                && let Some(vid) = vr
+                    .get("videoId")
+                    .and_then(Value::as_str)
+                    .and_then(validate_video_id)
+                && seen.insert(vid.clone())
+            {
+                let title = vr
+                    .pointer("/title/runs/0/text")
+                    .or_else(|| vr.pointer("/title/simpleText"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let duration = vr
+                    .pointer("/lengthText/simpleText")
+                    .and_then(Value::as_str)
+                    .and_then(parse_duration_text);
+                let uploader = vr
+                    .pointer("/ownerText/runs/0/text")
+                    .or_else(|| vr.pointer("/shortBylineText/runs/0/text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let mut thumbnails = Vec::new();
+                if let Some(arr) = vr
+                    .pointer("/thumbnail/thumbnails")
+                    .and_then(Value::as_array)
+                {
+                    for t in arr {
+                        if let Some(u) = t.get("url").and_then(Value::as_str) {
+                            thumbnails.push(Thumbnail {
+                                url: u.to_owned(),
+                                width: t.get("width").and_then(Value::as_u64).map(|v| v as u32),
+                                height: t.get("height").and_then(Value::as_u64).map(|v| v as u32),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                let thumb = thumbnails
+                    .last()
+                    .map(|t| t.url.clone())
+                    .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")));
+                let watch_url = format!("https://www.youtube.com/watch?v={vid}");
+                entries.push(PlaylistEntry {
+                    id: vid,
+                    title,
+                    url: watch_url.clone(),
+                    duration,
+                    webpage_url: Some(watch_url),
+                    uploader: uploader.clone(),
+                    channel: uploader,
+                    thumbnail: thumb,
+                    thumbnails,
+                    ..Default::default()
+                });
+                return;
+            }
+            if let Some(lockup) = map.get("lockupViewModel")
+                && let Some(entry) = parse_lockup_video_entry(lockup, seen)
+            {
+                entries.push(entry);
+                return;
+            }
+            for child in map.values() {
+                if entries.len() >= limit {
+                    break;
+                }
+                collect_search_renderers(child, entries, seen, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_duration_text(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.contains(':') {
+        return None;
+    }
+    let mut total = 0_u64;
+    for part in trimmed.split(':') {
+        let n: u64 = part.trim().parse().ok()?;
+        total = total.saturating_mul(60).saturating_add(n);
+    }
+    Some(total as f64)
 }
 
 fn parse_mime_type(mime: &str) -> (String, Option<String>, Option<String>) {
@@ -1318,5 +1626,62 @@ mod tests {
         let auth = compute_sapisidhash("https://www.youtube.com", "my_sapisid", 1_700_000_000);
         assert!(auth.starts_with("SAPISIDHASH 1700000000_"));
         assert_eq!(auth.len(), "SAPISIDHASH 1700000000_".len() + 40);
+    }
+
+    #[test]
+    fn parses_lockup_view_model_playlist_entries() {
+        let fixture = serde_json::json!({
+            "metadata": { "playlistMetadataRenderer": { "title": "Hits" } },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "itemSectionRenderer": {
+                                            "contents": [{
+                                                "lockupViewModel": {
+                                                    "contentId": "fOT0BUpITw8",
+                                                    "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                    "metadata": {
+                                                        "lockupMetadataViewModel": {
+                                                            "title": { "content": "Song Name" }
+                                                        }
+                                                    },
+                                                    "contentImage": {
+                                                        "thumbnailViewModel": {
+                                                            "overlays": [{
+                                                                "thumbnailBottomOverlayViewModel": {
+                                                                    "badges": [{
+                                                                        "thumbnailBadgeViewModel": {
+                                                                            "text": "3:55"
+                                                                        }
+                                                                    }]
+                                                                }
+                                                            }]
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let pl = parse_playlist_browse_response(
+            "PLtest",
+            "https://www.youtube.com/playlist?list=PLtest",
+            &fixture,
+        );
+        assert_eq!(pl.playlist_count, Some(1));
+        assert_eq!(pl.entries.len(), 1);
+        assert_eq!(pl.entries[0].id, "fOT0BUpITw8");
+        assert_eq!(pl.entries[0].title.as_deref(), Some("Song Name"));
+        assert_eq!(pl.entries[0].duration, Some(235.0));
     }
 }
