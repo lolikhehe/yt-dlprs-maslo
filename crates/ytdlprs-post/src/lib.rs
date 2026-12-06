@@ -21,8 +21,8 @@ enum NativeMuxKind {
 /// use compatible ISO-BMFF (MP4/M4A) or EBML (`WebM`) containers.
 ///
 /// Returns `Ok(true)` if the output file was produced natively without spawning `ffmpeg`,
-/// or `Ok(false)` if the formats/containers require an `ffmpeg` fallback (e.g. fragmented MP4
-/// or cross-container MKV merges).
+/// or `Ok(false)` if the formats/containers require an `ffmpeg` fallback (e.g. mixed
+/// classic+fragmented MP4 or cross-container MKV merges).
 pub async fn native_mux_if_supported(
     video_path: &Path,
     audio_path: &Path,

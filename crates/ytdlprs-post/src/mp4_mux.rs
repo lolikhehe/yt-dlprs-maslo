@@ -89,10 +89,12 @@ impl Mp4Node {
     }
 }
 
-/// Losslessly mux a video-only MP4 and an audio-only MP4/M4A into a single fast-start MP4 file
-/// in pure Rust (2-pass `stco`/`co64` + `tkhd`/`mvhd` rewriting, streaming `mdat` copy).
+/// Losslessly mux a video-only MP4 and an audio-only MP4/M4A into a single MP4 file
+/// in pure Rust.
 ///
-/// Fragmented MP4 inputs (`mvex`/`moof`) return `PostError::UnsupportedNativeMux`.
+/// Supports both classic ISO-BMFF (2-pass `stco`/`co64` + `tkhd`/`mvhd` fast-start muxing)
+/// and fragmented ISO-BMFF (`mvex`/`moof`/`mdat` timestamp-interleaved muxing).
+/// Mixed classic + fragmented inputs return `PostError::UnsupportedNativeMux`.
 pub fn mux_mp4_tracks(
     video_path: &Path,
     audio_path: &Path,
@@ -107,9 +109,6 @@ pub fn mux_mp4_tracks(
     let v_boxes = scan_top_level_boxes(&mut v_file, v_len)?;
     let a_boxes = scan_top_level_boxes(&mut a_file, a_len)?;
 
-    reject_fragmented(&v_boxes, "video")?;
-    reject_fragmented(&a_boxes, "audio")?;
-
     let v_moov_hdr = find_box(&v_boxes, *b"moov")
         .ok_or_else(|| PostError::InvalidContainer("video MP4 missing 'moov' box".into()))?;
     let a_moov_hdr = find_box(&a_boxes, *b"moov")
@@ -121,9 +120,12 @@ pub fn mux_mp4_tracks(
     let v_moov = parse_container_tree(*b"moov", &v_moov_bytes)?;
     let a_moov = parse_container_tree(*b"moov", &a_moov_bytes)?;
 
-    if has_child_box(&v_moov, *b"mvex") || has_child_box(&a_moov, *b"mvex") {
+    let v_is_frag = v_boxes.iter().any(|b| &b.kind == b"moof") || has_child_box(&v_moov, *b"mvex");
+    let a_is_frag = a_boxes.iter().any(|b| &b.kind == b"moof") || has_child_box(&a_moov, *b"mvex");
+
+    if v_is_frag != a_is_frag {
         return Err(PostError::UnsupportedNativeMux(
-            "fragmented MP4 ('mvex') requires ffmpeg fallback".into(),
+            "mixed classic and fragmented MP4 inputs require ffmpeg fallback".into(),
         ));
     }
 
@@ -154,6 +156,22 @@ pub fn mux_mp4_tracks(
     set_tkhd_track_id(&mut video_trak, 1)?;
     set_tkhd_track_id(&mut audio_trak, 2)?;
     update_mvhd_header(&mut mvhd_node, a_mvhd_node, 3)?;
+
+    if v_is_frag {
+        return mux_fragmented_mp4(
+            &mut v_file,
+            &mut a_file,
+            &v_boxes,
+            &a_boxes,
+            &v_moov,
+            &a_moov,
+            &ftyp_node,
+            mvhd_node,
+            video_trak,
+            audio_trak,
+            output_path,
+        );
+    }
 
     let mut v_mdats = collect_mdat_segments(&v_boxes)?;
     let mut a_mdats = collect_mdat_segments(&a_boxes)?;
@@ -245,6 +263,468 @@ pub fn mux_mp4_tracks(
     Ok(())
 }
 
+struct FragRef<'a> {
+    is_video: bool,
+    decode_time_sec: f64,
+    order: usize,
+    moof_hdr: &'a BoxHeader,
+    mdat_hdr: &'a BoxHeader,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mux_fragmented_mp4(
+    v_file: &mut BufReader<File>,
+    a_file: &mut BufReader<File>,
+    v_boxes: &[BoxHeader],
+    a_boxes: &[BoxHeader],
+    v_moov: &Mp4Node,
+    a_moov: &Mp4Node,
+    ftyp_node: &Mp4Node,
+    mvhd_node: Mp4Node,
+    video_trak: Mp4Node,
+    audio_trak: Mp4Node,
+    output_path: &Path,
+) -> Result<(), PostError> {
+    let v_timescale = read_mdhd_timescale(&video_trak).unwrap_or(1000).max(1);
+    let a_timescale = read_mdhd_timescale(&audio_trak).unwrap_or(48_000).max(1);
+
+    let v_trex = build_trex_node(v_moov, 1);
+    let a_trex = build_trex_node(a_moov, 2);
+    let mvex_node = Mp4Node::Container {
+        kind: *b"mvex",
+        children: vec![v_trex, a_trex],
+    };
+
+    let init_box = Mp4Node::Container {
+        kind: *b"moov",
+        children: vec![mvhd_node, video_trak, audio_trak, mvex_node],
+    };
+
+    let v_pairs = collect_moof_mdat_pairs(v_boxes)?;
+    let a_pairs = collect_moof_mdat_pairs(a_boxes)?;
+    if v_pairs.is_empty() || a_pairs.is_empty() {
+        return Err(PostError::InvalidContainer(
+            "fragmented MP4 missing moof/mdat fragment pairs".into(),
+        ));
+    }
+
+    let mut frags: Vec<FragRef<'_>> = Vec::with_capacity(v_pairs.len() + a_pairs.len());
+    for (idx, (moof_hdr, mdat_hdr)) in v_pairs.into_iter().enumerate() {
+        let frag_bytes = read_box_payload(v_file, moof_hdr)?;
+        let frag_tree = parse_container_tree(*b"moof", &frag_bytes)?;
+        let dts = extract_moof_decode_time(&frag_tree).unwrap_or(idx as u64) as f64
+            / f64::from(v_timescale);
+        frags.push(FragRef {
+            is_video: true,
+            decode_time_sec: dts,
+            order: idx,
+            moof_hdr,
+            mdat_hdr,
+        });
+    }
+    for (idx, (moof_hdr, mdat_hdr)) in a_pairs.into_iter().enumerate() {
+        let frag_bytes = read_box_payload(a_file, moof_hdr)?;
+        let frag_tree = parse_container_tree(*b"moof", &frag_bytes)?;
+        let dts = extract_moof_decode_time(&frag_tree).unwrap_or(idx as u64) as f64
+            / f64::from(a_timescale);
+        frags.push(FragRef {
+            is_video: false,
+            decode_time_sec: dts,
+            order: idx,
+            moof_hdr,
+            mdat_hdr,
+        });
+    }
+
+    frags.sort_by(|lhs, rhs| {
+        lhs.decode_time_sec
+            .total_cmp(&rhs.decode_time_sec)
+            .then_with(|| rhs.is_video.cmp(&lhs.is_video))
+            .then_with(|| lhs.order.cmp(&rhs.order))
+    });
+
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(output_path)?);
+    ftyp_node.write_to(&mut out)?;
+    init_box.write_to(&mut out)?;
+
+    for (seq_idx, frag) in frags.iter().enumerate() {
+        let seq_num = u32::try_from(seq_idx + 1).unwrap_or(u32::MAX);
+        let track_id = if frag.is_video { 1 } else { 2 };
+        let src_file = if frag.is_video {
+            &mut *v_file
+        } else {
+            &mut *a_file
+        };
+
+        let frag_bytes = read_box_payload(src_file, frag.moof_hdr)?;
+        let mut frag_tree = parse_container_tree(*b"moof", &frag_bytes)?;
+        let mdat_payload_len = frag.mdat_hdr.payload_len();
+        let mdat_hdr_len: u64 = if mdat_payload_len.saturating_add(8) > u64::from(u32::MAX) {
+            16
+        } else {
+            8
+        };
+        rewrite_moof_fragment(&mut frag_tree, seq_num, track_id, mdat_hdr_len)?;
+
+        frag_tree.write_to(&mut out)?;
+        if mdat_hdr_len == 8 {
+            let mdat_total = 8_u64.saturating_add(mdat_payload_len) as u32;
+            out.write_all(&mdat_total.to_be_bytes())?;
+            out.write_all(b"mdat")?;
+        } else {
+            let mdat_total = 16_u64.saturating_add(mdat_payload_len);
+            out.write_all(&1_u32.to_be_bytes())?;
+            out.write_all(b"mdat")?;
+            out.write_all(&mdat_total.to_be_bytes())?;
+        }
+        copy_file_slice(
+            src_file,
+            frag.mdat_hdr.payload_offset(),
+            mdat_payload_len,
+            &mut out,
+        )?;
+    }
+
+    out.flush()?;
+    Ok(())
+}
+
+fn collect_moof_mdat_pairs(
+    boxes: &[BoxHeader],
+) -> Result<Vec<(&BoxHeader, &BoxHeader)>, PostError> {
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    while i < boxes.len() {
+        if &boxes[i].kind == b"moof" {
+            let mut mdat_found = None;
+            let mut j = i + 1;
+            while j < boxes.len() {
+                if &boxes[j].kind == b"mdat" {
+                    mdat_found = Some(&boxes[j]);
+                    break;
+                }
+                if &boxes[j].kind == b"moof" {
+                    break;
+                }
+                j += 1;
+            }
+            let mdat_hdr = mdat_found.ok_or_else(|| {
+                PostError::InvalidContainer("'moof' fragment without matching 'mdat'".into())
+            })?;
+            pairs.push((&boxes[i], mdat_hdr));
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(pairs)
+}
+
+fn read_mdhd_timescale(trak: &Mp4Node) -> Option<u32> {
+    let mdia = find_child_node(trak, *b"mdia")?;
+    let Mp4Node::Leaf { payload, .. } = find_child_node(mdia, *b"mdhd")? else {
+        return None;
+    };
+    let version = *payload.first()?;
+    if version == 0 && payload.len() >= 16 {
+        Some(u32::from_be_bytes([
+            payload[12],
+            payload[13],
+            payload[14],
+            payload[15],
+        ]))
+    } else if version == 1 && payload.len() >= 24 {
+        Some(u32::from_be_bytes([
+            payload[20],
+            payload[21],
+            payload[22],
+            payload[23],
+        ]))
+    } else {
+        None
+    }
+}
+
+fn build_trex_node(moov: &Mp4Node, target_track_id: u32) -> Mp4Node {
+    if let Some(Mp4Node::Container { children, .. }) = find_child_node(moov, *b"mvex")
+        && let Some(Mp4Node::Leaf { payload, .. }) = children.iter().find(|c| c.kind() == *b"trex")
+        && payload.len() >= 24
+    {
+        let mut p = payload.clone();
+        p[4..8].copy_from_slice(&target_track_id.to_be_bytes());
+        return Mp4Node::Leaf {
+            kind: *b"trex",
+            payload: p,
+        };
+    }
+
+    let mut payload = vec![0_u8; 24];
+    payload[4..8].copy_from_slice(&target_track_id.to_be_bytes());
+    payload[8..12].copy_from_slice(&1_u32.to_be_bytes());
+    Mp4Node::Leaf {
+        kind: *b"trex",
+        payload,
+    }
+}
+
+fn extract_moof_decode_time(moof: &Mp4Node) -> Option<u64> {
+    let traf = find_child_node(moof, *b"traf")?;
+    let Mp4Node::Leaf { payload, .. } = find_child_node(traf, *b"tfdt")? else {
+        return None;
+    };
+    let version = *payload.first()?;
+    if version == 0 && payload.len() >= 8 {
+        Some(u64::from(u32::from_be_bytes([
+            payload[4], payload[5], payload[6], payload[7],
+        ])))
+    } else if version == 1 && payload.len() >= 12 {
+        Some(u64::from_be_bytes([
+            payload[4],
+            payload[5],
+            payload[6],
+            payload[7],
+            payload[8],
+            payload[9],
+            payload[10],
+            payload[11],
+        ]))
+    } else {
+        None
+    }
+}
+
+fn rewrite_moof_fragment(
+    moof: &mut Mp4Node,
+    seq_num: u32,
+    track_id: u32,
+    mdat_hdr_len: u64,
+) -> Result<(), PostError> {
+    let Mp4Node::Container { children, .. } = moof else {
+        return Err(PostError::InvalidContainer(
+            "expected 'moof' container".into(),
+        ));
+    };
+
+    for child in children.iter_mut() {
+        if child.kind() == *b"mfhd"
+            && let Mp4Node::Leaf { payload, .. } = child
+        {
+            if payload.len() < 8 {
+                return Err(PostError::InvalidContainer("truncated 'mfhd' box".into()));
+            }
+            payload[4..8].copy_from_slice(&seq_num.to_be_bytes());
+        } else if child.kind() == *b"traf" {
+            let mut default_sample_size = 0_u32;
+            if let Mp4Node::Container {
+                children: traf_children,
+                ..
+            } = child
+            {
+                for tc in traf_children.iter_mut() {
+                    if tc.kind() == *b"tfhd"
+                        && let Mp4Node::Leaf { payload, .. } = tc
+                    {
+                        default_sample_size = rewrite_tfhd(payload, track_id)?;
+                    }
+                }
+                for tc in traf_children.iter_mut() {
+                    if tc.kind() == *b"trun"
+                        && let Mp4Node::Leaf { payload, .. } = tc
+                    {
+                        ensure_trun_data_offset_field(payload)?;
+                    }
+                }
+            }
+            let _ = default_sample_size;
+        }
+    }
+
+    // `moof` size is now finalized; compute exact `trun.data_offset` relative to `moof` start
+    let moof_len = moof.encoded_len();
+    let mut cur_data_offset =
+        i32::try_from(moof_len.saturating_add(mdat_hdr_len)).map_err(|_| {
+            PostError::InvalidContainer("fragment moof+mdat offset overflows i32".into())
+        })?;
+
+    let Mp4Node::Container { children, .. } = moof else {
+        return Ok(());
+    };
+    for child in children.iter_mut() {
+        if child.kind() == *b"traf"
+            && let Mp4Node::Container {
+                children: traf_children,
+                ..
+            } = child
+        {
+            let mut default_sample_size = 0_u32;
+            for tc in traf_children.iter() {
+                if tc.kind() == *b"tfhd"
+                    && let Mp4Node::Leaf { payload, .. } = tc
+                {
+                    default_sample_size = read_tfhd_default_sample_size(payload);
+                }
+            }
+            for tc in traf_children.iter_mut() {
+                if tc.kind() == *b"trun"
+                    && let Mp4Node::Leaf { payload, .. } = tc
+                {
+                    payload[8..12].copy_from_slice(&cur_data_offset.to_be_bytes());
+                    let trun_data_bytes = compute_trun_data_bytes(payload, default_sample_size)?;
+                    cur_data_offset = cur_data_offset
+                        .saturating_add(i32::try_from(trun_data_bytes).unwrap_or(i32::MAX));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn rewrite_tfhd(payload: &mut Vec<u8>, track_id: u32) -> Result<u32, PostError> {
+    if payload.len() < 8 {
+        return Err(PostError::InvalidContainer("truncated 'tfhd' box".into()));
+    }
+    let version = payload[0];
+    let old_flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
+    let mut pos = 8_usize;
+
+    if (old_flags & 0x0000_0001) != 0 {
+        if payload.len() < pos + 8 {
+            return Err(PostError::InvalidContainer(
+                "truncated 'tfhd' base_data_offset".into(),
+            ));
+        }
+        // Strip base_data_offset so default-base-is-moof applies cleanly
+        payload.drain(pos..pos + 8);
+    }
+
+    let new_flags = (old_flags & !0x0000_0001) | 0x0002_0000;
+    let flag_bytes = new_flags.to_be_bytes();
+    payload[0] = version;
+    payload[1] = flag_bytes[1];
+    payload[2] = flag_bytes[2];
+    payload[3] = flag_bytes[3];
+    payload[4..8].copy_from_slice(&track_id.to_be_bytes());
+
+    if (new_flags & 0x0000_0002) != 0 {
+        pos += 4; // sample_description_index
+    }
+    if (new_flags & 0x0000_0008) != 0 {
+        pos += 4; // default_sample_duration
+    }
+    let default_size = if (new_flags & 0x0000_0010) != 0 && payload.len() >= pos + 4 {
+        u32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ])
+    } else {
+        0
+    };
+    Ok(default_size)
+}
+
+fn read_tfhd_default_sample_size(payload: &[u8]) -> u32 {
+    if payload.len() < 8 {
+        return 0;
+    }
+    let flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
+    let mut pos = 8_usize;
+    if (flags & 0x0000_0001) != 0 {
+        pos += 8;
+    }
+    if (flags & 0x0000_0002) != 0 {
+        pos += 4;
+    }
+    if (flags & 0x0000_0008) != 0 {
+        pos += 4;
+    }
+    if (flags & 0x0000_0010) != 0 && payload.len() >= pos + 4 {
+        u32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ])
+    } else {
+        0
+    }
+}
+
+fn ensure_trun_data_offset_field(payload: &mut Vec<u8>) -> Result<(), PostError> {
+    if payload.len() < 8 {
+        return Err(PostError::InvalidContainer("truncated 'trun' box".into()));
+    }
+    let flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
+    if (flags & 0x0000_0001) == 0 {
+        let new_flags = flags | 0x0000_0001;
+        let fb = new_flags.to_be_bytes();
+        payload[1] = fb[1];
+        payload[2] = fb[2];
+        payload[3] = fb[3];
+        payload.splice(8..8, [0, 0, 0, 0]);
+    }
+    if payload.len() < 12 {
+        return Err(PostError::InvalidContainer(
+            "truncated 'trun' data_offset".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn compute_trun_data_bytes(payload: &[u8], default_sample_size: u32) -> Result<u64, PostError> {
+    if payload.len() < 8 {
+        return Err(PostError::InvalidContainer("truncated 'trun' box".into()));
+    }
+    let flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
+    let sample_count =
+        u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+    let mut pos = 8_usize;
+    if (flags & 0x0000_0001) != 0 {
+        pos += 4; // data_offset
+    }
+    if (flags & 0x0000_0004) != 0 {
+        pos += 4; // first_sample_flags
+    }
+
+    let has_dur = (flags & 0x0000_0100) != 0;
+    let has_size = (flags & 0x0000_0200) != 0;
+    let has_flags = (flags & 0x0000_0400) != 0;
+    let has_cto = (flags & 0x0000_0800) != 0;
+
+    if !has_size {
+        return Ok(u64::from(default_sample_size) * (sample_count as u64));
+    }
+
+    let mut total = 0_u64;
+    for _ in 0..sample_count {
+        if has_dur {
+            pos += 4;
+        }
+        if payload.len() < pos + 4 {
+            return Err(PostError::InvalidContainer(
+                "truncated 'trun' sample table".into(),
+            ));
+        }
+        let sz = u32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]);
+        total = total.saturating_add(u64::from(sz));
+        pos += 4;
+        if has_flags {
+            pos += 4;
+        }
+        if has_cto {
+            pos += 4;
+        }
+    }
+    Ok(total)
+}
+
 fn copy_file_slice<R: Read + Seek, W: Write>(
     src: &mut R,
     offset: u64,
@@ -310,15 +790,6 @@ fn scan_top_level_boxes<R: Read + Seek>(
         offset = offset.saturating_add(size);
     }
     Ok(boxes)
-}
-
-fn reject_fragmented(boxes: &[BoxHeader], role: &str) -> Result<(), PostError> {
-    if boxes.iter().any(|b| &b.kind == b"moof") {
-        return Err(PostError::UnsupportedNativeMux(format!(
-            "fragmented {role} MP4 ('moof') requires ffmpeg fallback"
-        )));
-    }
-    Ok(())
 }
 
 fn find_box(boxes: &[BoxHeader], kind: [u8; 4]) -> Option<&BoxHeader> {
@@ -406,7 +877,16 @@ fn parse_container_tree(kind: [u8; 4], bytes: &[u8]) -> Result<Mp4Node, PostErro
 fn is_container_box(kind: [u8; 4]) -> bool {
     matches!(
         &kind,
-        b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"mvex" | b"udta"
+        b"moov"
+            | b"trak"
+            | b"mdia"
+            | b"minf"
+            | b"stbl"
+            | b"edts"
+            | b"mvex"
+            | b"udta"
+            | b"moof"
+            | b"traf"
     )
 }
 
@@ -806,8 +1286,187 @@ mod tests {
         assert_eq!(&got_a, a_payload);
     }
 
+    fn make_synthetic_frag_mp4(
+        handler: [u8; 4],
+        timescale: u32,
+        fragments: &[(u64, &[u8])],
+    ) -> Vec<u8> {
+        let ftyp = make_box(*b"ftyp", b"iso5\x00\x00\x02\x00iso5iso6mp41");
+
+        let mut mvhd_payload = vec![0_u8; 96];
+        mvhd_payload[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+        mvhd_payload[16..20].copy_from_slice(&2000_u32.to_be_bytes());
+        mvhd_payload[92..96].copy_from_slice(&2_u32.to_be_bytes());
+        let mvhd = make_box(*b"mvhd", &mvhd_payload);
+
+        let mut tkhd_payload = vec![0_u8; 80];
+        tkhd_payload[12..16].copy_from_slice(&1_u32.to_be_bytes());
+        let tkhd = make_box(*b"tkhd", &tkhd_payload);
+
+        let mut media_hdr_p = vec![0_u8; 24];
+        media_hdr_p[12..16].copy_from_slice(&timescale.to_be_bytes());
+        let media_hdr = make_box(*b"mdhd", &media_hdr_p);
+
+        let mut hdlr_payload = vec![0_u8; 24];
+        hdlr_payload[8..12].copy_from_slice(&handler);
+        let hdlr = make_box(*b"hdlr", &hdlr_payload);
+
+        let stbl = make_box(*b"stbl", &[]);
+        let minf = make_box(*b"minf", &stbl);
+        let mut mdia_bytes = media_hdr;
+        mdia_bytes.extend_from_slice(&hdlr);
+        mdia_bytes.extend_from_slice(&minf);
+        let mdia = make_box(*b"mdia", &mdia_bytes);
+        let mut trak_bytes = tkhd;
+        trak_bytes.extend_from_slice(&mdia);
+        let trak = make_box(*b"trak", &trak_bytes);
+
+        let mut trex_payload = vec![0_u8; 24];
+        trex_payload[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        trex_payload[8..12].copy_from_slice(&1_u32.to_be_bytes());
+        let mvex = make_box(*b"mvex", &make_box(*b"trex", &trex_payload));
+
+        let mut moov_bytes = mvhd;
+        moov_bytes.extend_from_slice(&trak);
+        moov_bytes.extend_from_slice(&mvex);
+        let moov = make_box(*b"moov", &moov_bytes);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&ftyp);
+        out.extend_from_slice(&moov);
+
+        for (idx, &(dts, payload)) in fragments.iter().enumerate() {
+            let mut mfhd_p = vec![0_u8; 8];
+            mfhd_p[4..8].copy_from_slice(&((idx + 1) as u32).to_be_bytes());
+            let frag_hdr = make_box(*b"mfhd", &mfhd_p);
+
+            // tfhd with base_data_offset (0x01) + default_sample_size (0x10)
+            let mut tfhd_p = vec![0_u8; 20];
+            tfhd_p[3] = 0x11;
+            tfhd_p[4..8].copy_from_slice(&1_u32.to_be_bytes());
+            tfhd_p[16..20].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            let track_frag_hdr = make_box(*b"tfhd", &tfhd_p);
+
+            let mut tfdt_p = vec![0_u8; 12];
+            tfdt_p[0] = 1; // version 1 (64-bit)
+            tfdt_p[4..12].copy_from_slice(&dts.to_be_bytes());
+            let tfdt = make_box(*b"tfdt", &tfdt_p);
+
+            // trun with sample_count=1, no data_offset flag yet
+            let mut trun_p = vec![0_u8; 8];
+            trun_p[4..8].copy_from_slice(&1_u32.to_be_bytes());
+            let trun = make_box(*b"trun", &trun_p);
+
+            let mut tf_bytes = track_frag_hdr;
+            tf_bytes.extend_from_slice(&tfdt);
+            tf_bytes.extend_from_slice(&trun);
+            let tf_box = make_box(*b"traf", &tf_bytes);
+
+            let mut frag_bytes = frag_hdr;
+            frag_bytes.extend_from_slice(&tf_box);
+            let frag_box = make_box(*b"moof", &frag_bytes);
+            let mdat = make_box(*b"mdat", payload);
+
+            out.extend_from_slice(&frag_box);
+            out.extend_from_slice(&mdat);
+        }
+        out
+    }
+
     #[test]
-    fn rejects_fragmented_mp4_cleanly() {
+    fn muxes_fragmented_video_and_audio_mp4_with_interleaved_moof_mdat() {
+        let dir = TempDir::new().unwrap();
+        let v_path = dir.path().join("v_frag.mp4");
+        let a_path = dir.path().join("a_frag.m4a");
+        let out_path = dir.path().join("out_frag.mp4");
+
+        // Video timescale = 1000 (0.0s, 1.0s), Audio timescale = 48000 (0.5s, 1.5s)
+        let v_bytes = make_synthetic_frag_mp4(*b"vide", 1000, &[(0, b"VID_0"), (1000, b"VID_1")]);
+        let a_bytes =
+            make_synthetic_frag_mp4(*b"soun", 48_000, &[(24_000, b"AUD_0"), (72_000, b"AUD_1")]);
+
+        std::fs::write(&v_path, v_bytes).unwrap();
+        std::fs::write(&a_path, a_bytes).unwrap();
+
+        mux_mp4_tracks(&v_path, &a_path, &out_path).unwrap();
+
+        let mut out_file = BufReader::new(File::open(&out_path).unwrap());
+        let out_len = out_file.seek(SeekFrom::End(0)).unwrap();
+        let boxes = scan_top_level_boxes(&mut out_file, out_len).unwrap();
+
+        // ftyp, moov, plus 4 (moof, mdat) pairs = 10 top-level boxes
+        assert_eq!(boxes.len(), 10);
+        assert_eq!(&boxes[0].kind, b"ftyp");
+        assert_eq!(&boxes[1].kind, b"moov");
+
+        let moov_bytes = read_box_payload(&mut out_file, &boxes[1]).unwrap();
+        let moov = parse_container_tree(*b"moov", &moov_bytes).unwrap();
+        let mvex = find_child_node(&moov, *b"mvex").unwrap();
+        let Mp4Node::Container {
+            children: mvex_kids,
+            ..
+        } = mvex
+        else {
+            panic!("expected mvex");
+        };
+        assert_eq!(mvex_kids.len(), 2);
+
+        // Verify interleaved fragment order (0.0s V, 0.5s A, 1.0s V, 1.5s A) + exact trun.data_offset
+        let mut collected = Vec::new();
+        for pair_idx in 0..4 {
+            let moof_hdr = &boxes[2 + pair_idx * 2];
+            let mdat_hdr = &boxes[3 + pair_idx * 2];
+            assert_eq!(&moof_hdr.kind, b"moof");
+            assert_eq!(&mdat_hdr.kind, b"mdat");
+
+            let frag_bytes = read_box_payload(&mut out_file, moof_hdr).unwrap();
+            let frag_tree = parse_container_tree(*b"moof", &frag_bytes).unwrap();
+            let Mp4Node::Leaf {
+                payload: mfhd_p, ..
+            } = find_child_node(&frag_tree, *b"mfhd").unwrap()
+            else {
+                panic!("expected mfhd");
+            };
+            assert_eq!(
+                u32::from_be_bytes([mfhd_p[4], mfhd_p[5], mfhd_p[6], mfhd_p[7]]),
+                (pair_idx + 1) as u32
+            );
+
+            let traf = find_child_node(&frag_tree, *b"traf").unwrap();
+            let Mp4Node::Leaf {
+                payload: tfhd_p, ..
+            } = find_child_node(traf, *b"tfhd").unwrap()
+            else {
+                panic!("expected tfhd");
+            };
+            let tid = u32::from_be_bytes([tfhd_p[4], tfhd_p[5], tfhd_p[6], tfhd_p[7]]);
+            let Mp4Node::Leaf {
+                payload: trun_p, ..
+            } = find_child_node(traf, *b"trun").unwrap()
+            else {
+                panic!("expected trun");
+            };
+            let data_off =
+                i32::from_be_bytes([trun_p[8], trun_p[9], trun_p[10], trun_p[11]]) as u64;
+            assert_eq!(moof_hdr.offset + data_off, mdat_hdr.payload_offset());
+
+            let mdat_data = read_box_payload(&mut out_file, mdat_hdr).unwrap();
+            collected.push((tid, String::from_utf8_lossy(&mdat_data).into_owned()));
+        }
+
+        assert_eq!(
+            collected,
+            vec![
+                (1, "VID_0".into()),
+                (2, "AUD_0".into()),
+                (1, "VID_1".into()),
+                (2, "AUD_1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_mixed_classic_and_fragmented_mp4_cleanly() {
         let dir = TempDir::new().unwrap();
         let v_path = dir.path().join("frag.mp4");
         let a_path = dir.path().join("a.m4a");
