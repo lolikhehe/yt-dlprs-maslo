@@ -39,7 +39,14 @@ pub async fn native_mux_if_supported(
 
     let res = tokio::task::spawn_blocking(move || match kind {
         NativeMuxKind::Mp4 => mux_mp4_tracks(&v, &a, &o),
-        NativeMuxKind::Webm => mux_webm_tracks(&v, &a, &o),
+        NativeMuxKind::Webm => {
+            if !has_ebml_magic(&v) || !has_ebml_magic(&a) {
+                return Err(PostError::UnsupportedNativeMux(
+                    "WebM input lacks EBML magic header".into(),
+                ));
+            }
+            mux_webm_tracks(&v, &a, &o)
+        }
     })
     .await
     .map_err(|e| PostError::Io(std::io::Error::other(e)))?;
@@ -79,12 +86,7 @@ fn detect_native_mux_kind(
         return Some(NativeMuxKind::Mp4);
     }
 
-    if out_ext == "webm"
-        && v_ext == "webm"
-        && matches!(a_ext.as_str(), "webm" | "opus")
-        && has_ebml_magic(video_path)
-        && has_ebml_magic(audio_path)
-    {
+    if out_ext == "webm" && v_ext == "webm" && matches!(a_ext.as_str(), "webm" | "opus") {
         return Some(NativeMuxKind::Webm);
     }
 

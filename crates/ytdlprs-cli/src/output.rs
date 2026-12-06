@@ -1,7 +1,9 @@
-use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
+use std::io::{self, Write};
+use std::sync::{Arc, RwLock};
 
 use indicatif::{ProgressBar, ProgressStyle};
-use serde_json::json;
+use serde::Serialize;
 use ytdlprs_core::{Format, MediaInfo};
 use ytdlprs_download::{ProgressCallback, ProgressEvent};
 
@@ -107,12 +109,44 @@ fn format_bytes(b: u64) -> String {
     }
 }
 
-fn truncate(s: &str, max_len: usize) -> String {
+fn truncate(s: &str, max_len: usize) -> Cow<'_, str> {
     if s.chars().count() <= max_len {
-        s.to_owned()
+        Cow::Borrowed(s)
     } else {
-        s.chars().take(max_len).collect()
+        Cow::Owned(s.chars().take(max_len).collect())
     }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+enum ProgressJsonEvent<'a> {
+    Started {
+        label: &'a str,
+        total_bytes: Option<u64>,
+        total_fragments: Option<usize>,
+    },
+    Progress {
+        label: &'a str,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        fragments_done: u64,
+        fragments_total: Option<usize>,
+        speed_bps: f64,
+    },
+    #[serde(rename = "fragment")]
+    Fragment {
+        label: &'a str,
+        index: usize,
+        total: usize,
+    },
+    Merging {
+        label: &'a str,
+    },
+    Finished {
+        label: &'a str,
+        total_bytes: u64,
+        elapsed_secs: f64,
+    },
 }
 
 pub fn make_progress_callback(
@@ -122,17 +156,16 @@ pub fn make_progress_callback(
 ) -> Option<ProgressCallback> {
     if progress_json {
         return Some(Arc::new(|ev: ProgressEvent| {
-            let payload = match ev {
+            let payload = match &ev {
                 ProgressEvent::Started {
                     label,
                     total_bytes,
                     total_fragments,
-                } => json!({
-                    "event": "started",
-                    "label": label,
-                    "total_bytes": total_bytes,
-                    "total_fragments": total_fragments,
-                }),
+                } => ProgressJsonEvent::Started {
+                    label,
+                    total_bytes: *total_bytes,
+                    total_fragments: *total_fragments,
+                },
                 ProgressEvent::Progress {
                     label,
                     downloaded_bytes,
@@ -140,41 +173,38 @@ pub fn make_progress_callback(
                     fragments_done,
                     fragments_total,
                     speed_bps,
-                } => json!({
-                    "event": "progress",
-                    "label": label,
-                    "downloaded_bytes": downloaded_bytes,
-                    "total_bytes": total_bytes,
-                    "fragments_done": fragments_done,
-                    "fragments_total": fragments_total,
-                    "speed_bps": speed_bps,
-                }),
+                } => ProgressJsonEvent::Progress {
+                    label,
+                    downloaded_bytes: *downloaded_bytes,
+                    total_bytes: *total_bytes,
+                    fragments_done: *fragments_done,
+                    fragments_total: *fragments_total,
+                    speed_bps: *speed_bps,
+                },
                 ProgressEvent::FragmentCompleted {
                     label,
                     index,
                     total,
-                } => json!({
-                    "event": "fragment",
-                    "label": label,
-                    "index": index,
-                    "total": total,
-                }),
-                ProgressEvent::Merging { label } => json!({
-                    "event": "merging",
-                    "label": label,
-                }),
+                } => ProgressJsonEvent::Fragment {
+                    label,
+                    index: *index,
+                    total: *total,
+                },
+                ProgressEvent::Merging { label } => ProgressJsonEvent::Merging { label },
                 ProgressEvent::Finished {
                     label,
                     total_bytes,
                     elapsed_secs,
-                } => json!({
-                    "event": "finished",
-                    "label": label,
-                    "total_bytes": total_bytes,
-                    "elapsed_secs": elapsed_secs,
-                }),
+                } => ProgressJsonEvent::Finished {
+                    label,
+                    total_bytes: *total_bytes,
+                    elapsed_secs: *elapsed_secs,
+                },
             };
-            println!("{payload}");
+            let mut out = io::stdout().lock();
+            if serde_json::to_writer(&mut out, &payload).is_ok() {
+                let _ = out.write_all(b"\n");
+            }
         }));
     }
 
@@ -182,81 +212,81 @@ pub fn make_progress_callback(
         return None;
     }
 
-    let bar_slot: Arc<Mutex<Option<ProgressBar>>> = Arc::new(Mutex::new(None));
-    Some(Arc::new(move |ev: ProgressEvent| {
-        let mut guard = bar_slot.lock().expect("progress mutex");
-        match ev {
-            ProgressEvent::Started {
-                label,
-                total_bytes,
-                total_fragments,
-            } => {
-                let pb = if let Some(total) = total_bytes {
-                    let b = ProgressBar::new(total);
-                    b.set_style(
-                        ProgressStyle::with_template(
-                            "{msg} [{bar:30.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
-                        )
-                        .expect("valid template")
-                        .progress_chars("=> "),
-                    );
-                    b
-                } else if let Some(frags) = total_fragments {
-                    let b = ProgressBar::new(frags as u64);
-                    b.set_style(
-                        ProgressStyle::with_template(
-                            "{msg} [{bar:30.cyan/blue}] {pos}/{len} frags ({elapsed_precise})",
-                        )
-                        .expect("valid template")
-                        .progress_chars("=> "),
-                    );
-                    b
+    let bar_slot: Arc<RwLock<Option<ProgressBar>>> = Arc::new(RwLock::new(None));
+    Some(Arc::new(move |ev: ProgressEvent| match ev {
+        ProgressEvent::Started {
+            label,
+            total_bytes,
+            total_fragments,
+        } => {
+            let pb = if let Some(total) = total_bytes {
+                let b = ProgressBar::new(total);
+                b.set_style(
+                    ProgressStyle::with_template(
+                        "{msg} [{bar:30.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+                    )
+                    .expect("valid template")
+                    .progress_chars("=> "),
+                );
+                b
+            } else if let Some(frags) = total_fragments {
+                let b = ProgressBar::new(frags as u64);
+                b.set_style(
+                    ProgressStyle::with_template(
+                        "{msg} [{bar:30.cyan/blue}] {pos}/{len} frags ({elapsed_precise})",
+                    )
+                    .expect("valid template")
+                    .progress_chars("=> "),
+                );
+                b
+            } else {
+                let b = ProgressBar::new_spinner();
+                b.set_style(
+                    ProgressStyle::with_template("{spinner} {msg} {bytes} ({bytes_per_sec})")
+                        .expect("valid template"),
+                );
+                b
+            };
+            pb.set_message(label);
+            *bar_slot.write().expect("progress rwlock") = Some(pb);
+        }
+        ProgressEvent::Progress {
+            downloaded_bytes,
+            total_bytes,
+            fragments_done,
+            fragments_total,
+            ..
+        } => {
+            let guard = bar_slot.read().expect("progress rwlock");
+            if let Some(pb) = guard.as_ref() {
+                if total_bytes.is_some() {
+                    pb.set_position(downloaded_bytes);
+                } else if fragments_total.is_some() {
+                    pb.set_position(fragments_done);
                 } else {
-                    let b = ProgressBar::new_spinner();
-                    b.set_style(
-                        ProgressStyle::with_template("{spinner} {msg} {bytes} ({bytes_per_sec})")
-                            .expect("valid template"),
-                    );
-                    b
-                };
-                pb.set_message(label);
-                *guard = Some(pb);
-            }
-            ProgressEvent::Progress {
-                downloaded_bytes,
-                total_bytes,
-                fragments_done,
-                fragments_total,
-                ..
-            } => {
-                if let Some(pb) = guard.as_ref() {
-                    if total_bytes.is_some() {
-                        pb.set_position(downloaded_bytes);
-                    } else if fragments_total.is_some() {
-                        pb.set_position(fragments_done);
-                    } else {
-                        pb.set_position(downloaded_bytes);
-                    }
+                    pb.set_position(downloaded_bytes);
                 }
             }
-            ProgressEvent::FragmentCompleted { .. } => {}
-            ProgressEvent::Merging { label } => {
-                if let Some(pb) = guard.as_ref() {
-                    pb.set_message(format!("merging {label}"));
-                }
+        }
+        ProgressEvent::FragmentCompleted { .. } => {}
+        ProgressEvent::Merging { label } => {
+            let guard = bar_slot.read().expect("progress rwlock");
+            if let Some(pb) = guard.as_ref() {
+                pb.set_message(format!("merging {label}"));
             }
-            ProgressEvent::Finished {
-                label,
-                total_bytes,
-                elapsed_secs,
-            } => {
-                if let Some(pb) = guard.take() {
-                    pb.finish_with_message(format!(
-                        "{label} done ({} in {:.2}s)",
-                        format_bytes(total_bytes),
-                        elapsed_secs
-                    ));
-                }
+        }
+        ProgressEvent::Finished {
+            label,
+            total_bytes,
+            elapsed_secs,
+        } => {
+            let mut guard = bar_slot.write().expect("progress rwlock");
+            if let Some(pb) = guard.take() {
+                pb.finish_with_message(format!(
+                    "{label} done ({} in {:.2}s)",
+                    format_bytes(total_bytes),
+                    elapsed_secs
+                ));
             }
         }
     }))

@@ -34,11 +34,16 @@ impl Extractor for SoundCloudExtractor {
     }
 
     fn matches(&self, url: &Url) -> bool {
-        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        let Some(host) = url.host_str() else {
             return false;
         };
-        let stripped = host.strip_prefix("www.").unwrap_or(&host);
-        if stripped != "soundcloud.com" && stripped != "on.soundcloud.com" {
+        let stripped = host
+            .get(..4)
+            .filter(|p| p.eq_ignore_ascii_case("www."))
+            .map_or(host, |_| &host[4..]);
+        if !stripped.eq_ignore_ascii_case("soundcloud.com")
+            && !stripped.eq_ignore_ascii_case("on.soundcloud.com")
+        {
             return false;
         }
         url.path_segments()
@@ -63,20 +68,20 @@ impl Extractor for SoundCloudExtractor {
                     message: format!("could not locate SoundCloud hydration data on '{url}'"),
                 })?;
 
-            let mut client_id = extract_client_id(&html);
-            if client_id.is_none() {
-                client_id = discover_client_id_from_html_scripts(
-                    &html,
-                    http,
-                    &options.extra_headers,
-                    cancel,
-                    false,
-                )
-                .await;
-            }
             let mut result = parse_sc_hydration(url.as_str(), &hydration, &options.extra_headers)?;
 
             if let ExtractResult::Video(ref mut info) = result {
+                let mut client_id = extract_client_id(&html);
+                if client_id.is_none() {
+                    client_id = discover_client_id_from_html_scripts(
+                        &html,
+                        http,
+                        &options.extra_headers,
+                        cancel,
+                        false,
+                    )
+                    .await;
+                }
                 resolve_transcoding_endpoints(
                     info,
                     client_id.as_deref(),
@@ -217,6 +222,11 @@ fn cached_client_id_lock() -> &'static tokio::sync::RwLock<Option<String>> {
     CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
 }
 
+fn client_id_discovery_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn extract_client_id(text: &str) -> Option<String> {
     static CLIENT_ID_RE: OnceLock<Regex> = OnceLock::new();
     let re = CLIENT_ID_RE.get_or_init(|| {
@@ -250,6 +260,15 @@ pub(crate) async fn discover_soundcloud_client_id(
             return Some(cid.clone());
         }
     }
+
+    let _flight = client_id_discovery_lock().lock().await;
+    {
+        let guard = cached_client_id_lock().read().await;
+        if let Some(cid) = guard.as_ref() {
+            return Some(cid.clone());
+        }
+    }
+
     let html = http
         .get_text("https://soundcloud.com/discover", headers, cancel)
         .await
@@ -259,7 +278,7 @@ pub(crate) async fn discover_soundcloud_client_id(
         *guard = Some(cid.clone());
         return Some(cid);
     }
-    discover_client_id_from_html_scripts(&html, http, headers, cancel, true).await
+    scan_html_scripts_for_client_id(&html, http, headers, cancel).await
 }
 
 async fn discover_client_id_from_html_scripts(
@@ -276,6 +295,23 @@ async fn discover_client_id_from_html_scripts(
         }
     }
 
+    let _flight = client_id_discovery_lock().lock().await;
+    if !force_refresh {
+        let guard = cached_client_id_lock().read().await;
+        if let Some(cid) = guard.as_ref() {
+            return Some(cid.clone());
+        }
+    }
+
+    scan_html_scripts_for_client_id(html, http, headers, cancel).await
+}
+
+async fn scan_html_scripts_for_client_id(
+    html: &str,
+    http: &HttpClient,
+    headers: &BTreeMap<String, String>,
+    cancel: &CancellationToken,
+) -> Option<String> {
     let scripts = extract_asset_script_urls(html);
     for script_url in scripts.into_iter().rev().take(8) {
         if let Ok(js) = http.get_text(&script_url, headers, cancel).await
@@ -289,6 +325,15 @@ async fn discover_client_id_from_html_scripts(
     None
 }
 
+fn build_transcoding_query_url(base_url: &str, cid: Option<&str>) -> String {
+    if let Some(cid) = cid {
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        format!("{base_url}{sep}client_id={cid}")
+    } else {
+        base_url.to_owned()
+    }
+}
+
 async fn resolve_transcoding_endpoints(
     info: &mut MediaInfo,
     initial_client_id: Option<&str>,
@@ -297,29 +342,30 @@ async fn resolve_transcoding_endpoints(
     headers: &BTreeMap<String, String>,
     cancel: &CancellationToken,
 ) -> Result<(), ExtractError> {
-    let mut active_cid = initial_client_id.map(str::to_owned);
-    let mut refreshed = false;
+    let pending: Vec<usize> = info
+        .formats
+        .iter()
+        .enumerate()
+        .filter(|(_, fmt)| fmt.url.contains("api-v2.soundcloud.com/media/"))
+        .map(|(idx, _)| idx)
+        .collect();
 
-    for fmt in &mut info.formats {
-        if !fmt.url.contains("api-v2.soundcloud.com/media/") {
-            continue;
-        }
-        let mut resolved_ok = false;
+    if let Some((&first_idx, rest_indices)) = pending.split_first() {
+        let mut active_cid = initial_client_id.map(str::to_owned);
+        let mut refreshed = false;
+
+        // Resolve the first transcoding sequentially so any stale client_id is refreshed once.
         for attempt in 0..2 {
-            let query_url = if let Some(cid) = active_cid.as_deref() {
-                let sep = if fmt.url.contains('?') { '&' } else { '?' };
-                format!("{}{sep}client_id={cid}", fmt.url)
-            } else {
-                fmt.url.clone()
-            };
+            let query_url =
+                build_transcoding_query_url(&info.formats[first_idx].url, active_cid.as_deref());
             match http.get_json::<Value>(&query_url, headers, cancel).await {
                 Ok(resp) => {
                     if let Some(resolved) = resp.get("url").and_then(Value::as_str) {
+                        let fmt = &mut info.formats[first_idx];
                         resolved.clone_into(&mut fmt.url);
                         if fmt.protocol == Protocol::Hls {
                             fmt.manifest_url = Some(resolved.to_owned());
                         }
-                        resolved_ok = true;
                         break;
                     }
                 }
@@ -341,7 +387,45 @@ async fn resolve_transcoding_endpoints(
             }
             break;
         }
-        let _ = resolved_ok;
+
+        // Resolve remaining transcodings concurrently with the validated client_id.
+        if !rest_indices.is_empty() {
+            let shared_headers = Arc::new(headers.clone());
+            let mut join_set = tokio::task::JoinSet::new();
+            for &idx in rest_indices {
+                let query_url =
+                    build_transcoding_query_url(&info.formats[idx].url, active_cid.as_deref());
+                let http_c = http.clone();
+                let headers_c = Arc::clone(&shared_headers);
+                let cancel_c = cancel.clone();
+                join_set.spawn(async move {
+                    let res = http_c
+                        .get_json::<Value>(&query_url, &headers_c, &cancel_c)
+                        .await;
+                    (idx, res)
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((idx, Ok(resp))) => {
+                        if let Some(resolved) = resp.get("url").and_then(Value::as_str) {
+                            let fmt = &mut info.formats[idx];
+                            resolved.clone_into(&mut fmt.url);
+                            if fmt.protocol == Protocol::Hls {
+                                fmt.manifest_url = Some(resolved.to_owned());
+                            }
+                        }
+                    }
+                    Ok((_, Err(err))) => {
+                        tracing::debug!(error = %err, "SoundCloud transcoding request failed");
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "SoundCloud transcoding task panicked");
+                    }
+                }
+            }
+        }
     }
 
     if info

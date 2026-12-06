@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -31,8 +33,8 @@ pub struct HlsSegment {
     pub sequence: u64,
     pub title: Option<String>,
     pub byte_range: Option<HlsByteRange>,
-    pub key: Option<HlsKey>,
-    pub map_uri: Option<String>,
+    pub key: Option<Arc<HlsKey>>,
+    pub map_uri: Option<Arc<str>>,
     pub map_byte_range: Option<HlsByteRange>,
     pub discontinuity: bool,
 }
@@ -85,9 +87,7 @@ pub fn parse_hls_playlist(content: &str, base_url: &str) -> Result<HlsPlaylist, 
     let base = Url::parse(base_url)
         .map_err(|e| CoreError::ManifestParse(format!("invalid HLS base URL '{base_url}': {e}")))?;
 
-    let is_master = content
-        .lines()
-        .any(|line| line.trim_start().starts_with("#EXT-X-STREAM-INF"));
+    let is_master = content.contains("#EXT-X-STREAM-INF");
 
     if is_master {
         parse_master(content, &base).map(HlsPlaylist::Master)
@@ -100,6 +100,7 @@ fn parse_master(content: &str, base: &Url) -> Result<HlsMasterPlaylist, CoreErro
     let mut variants = Vec::new();
     let mut media_tracks = Vec::new();
     let mut pending_stream_inf: Option<HlsVariant> = None;
+    let base_prefix = url_dir_prefix(base);
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -107,42 +108,69 @@ fn parse_master(content: &str, base: &Url) -> Result<HlsMasterPlaylist, CoreErro
             continue;
         }
         if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
-            let attrs = parse_attributes(rest);
-            let uri = attrs.get("URI").map(|u| resolve_url(base, u)).transpose()?;
+            let mut media_type = String::new();
+            let mut group_id = String::new();
+            let mut name = String::new();
+            let mut language = None;
+            let mut uri_raw: Option<&str> = None;
+            let mut default = false;
+            let mut autoselect = false;
+            for_each_attr(rest, |k, v| {
+                if k.eq_ignore_ascii_case("TYPE") {
+                    v.clone_into(&mut media_type);
+                } else if k.eq_ignore_ascii_case("GROUP-ID") {
+                    v.clone_into(&mut group_id);
+                } else if k.eq_ignore_ascii_case("NAME") {
+                    v.clone_into(&mut name);
+                } else if k.eq_ignore_ascii_case("LANGUAGE") {
+                    language = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("URI") {
+                    uri_raw = Some(v);
+                } else if k.eq_ignore_ascii_case("DEFAULT") {
+                    default = v.eq_ignore_ascii_case("YES");
+                } else if k.eq_ignore_ascii_case("AUTOSELECT") {
+                    autoselect = v.eq_ignore_ascii_case("YES");
+                }
+            });
+            let uri = uri_raw
+                .map(|u| resolve_url(base, base_prefix, u))
+                .transpose()?;
             media_tracks.push(HlsMediaTrack {
-                media_type: attrs.get("TYPE").cloned().unwrap_or_default(),
-                group_id: attrs.get("GROUP-ID").cloned().unwrap_or_default(),
-                name: attrs.get("NAME").cloned().unwrap_or_default(),
-                language: attrs.get("LANGUAGE").cloned(),
+                media_type,
+                group_id,
+                name,
+                language,
                 uri,
-                default: attrs
-                    .get("DEFAULT")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("YES")),
-                autoselect: attrs
-                    .get("AUTOSELECT")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("YES")),
+                default,
+                autoselect,
             });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
-            let attrs = parse_attributes(rest);
-            let (width, height) = attrs
-                .get("RESOLUTION")
-                .and_then(|r| parse_resolution(r))
-                .map_or((None, None), |(w, h)| (Some(w), Some(h)));
-            pending_stream_inf = Some(HlsVariant {
-                uri: String::new(),
-                bandwidth: attrs.get("BANDWIDTH").and_then(|v| v.parse().ok()),
-                average_bandwidth: attrs.get("AVERAGE-BANDWIDTH").and_then(|v| v.parse().ok()),
-                width,
-                height,
-                fps: attrs.get("FRAME-RATE").and_then(|v| v.parse().ok()),
-                codecs: attrs.get("CODECS").cloned(),
-                audio_group: attrs.get("AUDIO").cloned(),
-                name: attrs.get("NAME").cloned(),
+            let mut variant = HlsVariant::default();
+            for_each_attr(rest, |k, v| {
+                if k.eq_ignore_ascii_case("BANDWIDTH") {
+                    variant.bandwidth = v.parse().ok();
+                } else if k.eq_ignore_ascii_case("AVERAGE-BANDWIDTH") {
+                    variant.average_bandwidth = v.parse().ok();
+                } else if k.eq_ignore_ascii_case("RESOLUTION") {
+                    if let Some((w, h)) = parse_resolution(v) {
+                        variant.width = Some(w);
+                        variant.height = Some(h);
+                    }
+                } else if k.eq_ignore_ascii_case("FRAME-RATE") {
+                    variant.fps = v.parse().ok();
+                } else if k.eq_ignore_ascii_case("CODECS") {
+                    variant.codecs = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("AUDIO") {
+                    variant.audio_group = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("NAME") {
+                    variant.name = Some(v.to_owned());
+                }
             });
+            pending_stream_inf = Some(variant);
         } else if !line.starts_with('#')
             && let Some(mut variant) = pending_stream_inf.take()
         {
-            variant.uri = resolve_url(base, line)?;
+            variant.uri = resolve_url(base, base_prefix, line)?;
             variants.push(variant);
         }
     }
@@ -158,9 +186,10 @@ fn parse_media(content: &str, base: &Url) -> Result<HlsMediaPlaylist, CoreError>
     let mut media_sequence = 0_u64;
     let mut is_endlist = false;
     let mut segments = Vec::new();
+    let base_prefix = url_dir_prefix(base);
 
-    let mut current_key: Option<HlsKey> = None;
-    let mut current_map_uri: Option<String> = None;
+    let mut current_key: Option<Arc<HlsKey>> = None;
+    let mut current_map_uri: Option<Arc<str>> = None;
     let mut current_map_byte_range: Option<HlsByteRange> = None;
     let mut pending_duration: Option<f64> = None;
     let mut pending_title: Option<String> = None;
@@ -183,30 +212,48 @@ fn parse_media(content: &str, base: &Url) -> Result<HlsMediaPlaylist, CoreError>
         } else if line == "#EXT-X-DISCONTINUITY" {
             discontinuity = true;
         } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
-            let attrs = parse_attributes(rest);
-            let method = match attrs
-                .get("METHOD")
-                .map(|m| m.to_ascii_uppercase())
-                .as_deref()
-            {
-                Some("NONE") | None => HlsKeyMethod::None,
-                Some("AES-128") => HlsKeyMethod::Aes128,
-                Some("SAMPLE-AES") => HlsKeyMethod::SampleAes,
-                Some(other) => HlsKeyMethod::Other(other.to_owned()),
+            let mut method_raw: Option<&str> = None;
+            let mut uri_raw: Option<&str> = None;
+            let mut iv_raw: Option<&str> = None;
+            for_each_attr(rest, |k, v| {
+                if k.eq_ignore_ascii_case("METHOD") {
+                    method_raw = Some(v);
+                } else if k.eq_ignore_ascii_case("URI") {
+                    uri_raw = Some(v);
+                } else if k.eq_ignore_ascii_case("IV") {
+                    iv_raw = Some(v);
+                }
+            });
+            let method = match method_raw {
+                None => HlsKeyMethod::None,
+                Some(m) if m.eq_ignore_ascii_case("NONE") => HlsKeyMethod::None,
+                Some(m) if m.eq_ignore_ascii_case("AES-128") => HlsKeyMethod::Aes128,
+                Some(m) if m.eq_ignore_ascii_case("SAMPLE-AES") => HlsKeyMethod::SampleAes,
+                Some(other) => HlsKeyMethod::Other(other.to_ascii_uppercase()),
             };
             if method == HlsKeyMethod::None {
                 current_key = None;
             } else {
-                let uri = attrs.get("URI").map(|u| resolve_url(base, u)).transpose()?;
-                let iv = attrs.get("IV").and_then(|s| parse_iv_hex(s));
-                current_key = Some(HlsKey { method, uri, iv });
+                let uri = uri_raw
+                    .map(|u| resolve_url(base, base_prefix, u))
+                    .transpose()?;
+                let iv = iv_raw.and_then(parse_iv_hex);
+                current_key = Some(Arc::new(HlsKey { method, uri, iv }));
             }
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
-            let attrs = parse_attributes(rest);
-            current_map_uri = attrs.get("URI").map(|u| resolve_url(base, u)).transpose()?;
-            current_map_byte_range = attrs
-                .get("BYTERANGE")
-                .and_then(|br| parse_byte_range(br, 0));
+            let mut uri_raw: Option<&str> = None;
+            let mut br_raw: Option<&str> = None;
+            for_each_attr(rest, |k, v| {
+                if k.eq_ignore_ascii_case("URI") {
+                    uri_raw = Some(v);
+                } else if k.eq_ignore_ascii_case("BYTERANGE") {
+                    br_raw = Some(v);
+                }
+            });
+            current_map_uri = uri_raw
+                .map(|u| resolve_url(base, base_prefix, u).map(Arc::<str>::from))
+                .transpose()?;
+            current_map_byte_range = br_raw.and_then(|br| parse_byte_range(br, 0));
         } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             if let Some(br) = parse_byte_range(rest.trim(), last_byte_end) {
                 last_byte_end = br.offset + br.length;
@@ -221,7 +268,7 @@ fn parse_media(content: &str, base: &Url) -> Result<HlsMediaPlaylist, CoreError>
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned);
         } else if !line.starts_with('#') {
-            let uri = resolve_url(base, line)?;
+            let uri = resolve_url(base, base_prefix, line)?;
             let seq = media_sequence + seq_offset;
             seq_offset += 1;
             segments.push(HlsSegment {
@@ -247,7 +294,62 @@ fn parse_media(content: &str, base: &Url) -> Result<HlsMediaPlaylist, CoreError>
     })
 }
 
-fn resolve_url(base: &Url, relative: &str) -> Result<String, CoreError> {
+pub(crate) fn url_dir_prefix(base: &Url) -> Option<&str> {
+    if !matches!(base.scheme(), "http" | "https") {
+        return None;
+    }
+    let s = base.as_str();
+    let without_qf = s.split(['?', '#']).next()?;
+    let scheme_end = without_qf.find("://")?;
+    let after_scheme = &without_qf[scheme_end + 3..];
+    let last_slash = after_scheme.rfind('/')?;
+    Some(&without_qf[..=scheme_end + 3 + last_slash])
+}
+
+pub(crate) fn is_simple_relative_uri(relative: &str) -> bool {
+    if relative.is_empty() || relative.starts_with(['/', '?', '#', '.']) {
+        return false;
+    }
+    let path_part = relative.split(['?', '#']).next().unwrap_or(relative);
+    if path_part.contains(':') || path_part.contains("/.") {
+        return false;
+    }
+    relative.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_'
+                    | b'.'
+                    | b'~'
+                    | b'/'
+                    | b'?'
+                    | b'&'
+                    | b'='
+                    | b'%'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'$'
+                    | b'!'
+                    | b'*'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'@'
+                    | b':'
+            )
+    })
+}
+
+fn resolve_url(base: &Url, base_prefix: Option<&str>, relative: &str) -> Result<String, CoreError> {
+    if let Some(prefix) = base_prefix
+        && is_simple_relative_uri(relative)
+    {
+        let mut out = String::with_capacity(prefix.len() + relative.len());
+        out.push_str(prefix);
+        out.push_str(relative);
+        return Ok(out);
+    }
     base.join(relative).map(Into::into).map_err(|e| {
         CoreError::ManifestParse(format!("failed to resolve HLS URL '{relative}': {e}"))
     })
@@ -273,17 +375,18 @@ fn parse_byte_range(s: &str, default_offset: u64) -> Option<HlsByteRange> {
 }
 
 fn parse_iv_hex(s: &str) -> Option<[u8; 16]> {
-    let hex_str = s
-        .trim()
+    let trimmed = s.trim();
+    let hex_str = trimmed
         .strip_prefix("0x")
-        .or_else(|| s.trim().strip_prefix("0X"))
-        .unwrap_or(s.trim());
-    if hex_str.len() > 32 || hex_str.is_empty() {
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex_str.len() > 32 || hex_str.is_empty() || !hex_str.is_ascii() {
         return None;
     }
-    let padded = format!("{hex_str:0>32}");
+    let mut padded = [b'0'; 32];
+    padded[32 - hex_str.len()..].copy_from_slice(hex_str.as_bytes());
     let mut out = [0_u8; 16];
-    let (chunks, _) = padded.as_bytes().as_chunks::<2>();
+    let (chunks, _) = padded.as_chunks::<2>();
     for (i, chunk) in chunks.iter().enumerate() {
         let pair = std::str::from_utf8(chunk).ok()?;
         out[i] = u8::from_str_radix(pair, 16).ok()?;
@@ -291,8 +394,7 @@ fn parse_iv_hex(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn parse_attributes(input: &str) -> std::collections::BTreeMap<String, String> {
-    let mut map = std::collections::BTreeMap::new();
+fn for_each_attr<'a>(input: &'a str, mut on_attr: impl FnMut(&'a str, &'a str)) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -308,7 +410,7 @@ fn parse_attributes(input: &str) -> std::collections::BTreeMap<String, String> {
         if i >= len {
             break;
         }
-        let key = input[key_start..i].trim().to_ascii_uppercase();
+        let key = input[key_start..i].trim();
         i += 1; // skip '='
 
         let val = if i < len && bytes[i] == b'"' {
@@ -317,7 +419,7 @@ fn parse_attributes(input: &str) -> std::collections::BTreeMap<String, String> {
             while i < len && bytes[i] != b'"' {
                 i += 1;
             }
-            let v = input[val_start..i].to_owned();
+            let v = &input[val_start..i];
             if i < len {
                 i += 1;
             }
@@ -327,15 +429,13 @@ fn parse_attributes(input: &str) -> std::collections::BTreeMap<String, String> {
             while i < len && bytes[i] != b',' {
                 i += 1;
             }
-            input[val_start..i].trim().to_owned()
+            input[val_start..i].trim()
         };
 
         if !key.is_empty() {
-            map.insert(key, val);
+            on_attr(key, val);
         }
     }
-
-    map
 }
 
 #[cfg(test)]

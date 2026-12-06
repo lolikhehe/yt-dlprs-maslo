@@ -79,12 +79,39 @@ pub fn extract_tralbum_json(html: &str) -> Option<Value> {
 }
 
 fn unescape_html_entities(raw: &str) -> String {
-    raw.replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        if let Some(after) = rest.strip_prefix("&quot;") {
+            out.push('"');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&amp;") {
+            out.push('&');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&lt;") {
+            out.push('<');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&gt;") {
+            out.push('>');
+            rest = after;
+        } else if let Some(after) = rest
+            .strip_prefix("&#39;")
+            .or_else(|| rest.strip_prefix("&#x27;"))
+        {
+            out.push('\'');
+            rest = after;
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub fn parse_bandcamp_tralbum(

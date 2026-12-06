@@ -91,3 +91,29 @@ pub fn save_state_atomic<T: Serialize>(path: &Path, state: &T) -> Result<(), Dow
 pub fn remove_state(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
+
+pub async fn load_state_async<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let content = tokio::fs::read(path).await.ok()?;
+    serde_json::from_slice(&content).ok()
+}
+
+pub async fn save_state_atomic_async<T: Serialize>(
+    path: &Path,
+    state: &T,
+) -> Result<(), DownloadError> {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let data = serde_json::to_vec(state).map_err(|e| std::io::Error::other(e.to_string()))?;
+    tokio::fs::write(&tmp_path, &data).await?;
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    tokio::fs::rename(&tmp_path, path).await?;
+    Ok(())
+}
+
+pub async fn remove_state_async(path: &Path) {
+    let _ = tokio::fs::remove_file(path).await;
+}

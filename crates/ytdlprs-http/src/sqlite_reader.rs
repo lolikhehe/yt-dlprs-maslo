@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::HttpError;
@@ -63,7 +63,8 @@ pub struct SqliteDb {
     file_len: u64,
     page_size: usize,
     usable_size: usize,
-    wal_pages: HashMap<u32, Vec<u8>>,
+    wal_file: Option<File>,
+    wal_pages: HashMap<u32, u64>,
 }
 
 impl SqliteDb {
@@ -106,10 +107,10 @@ impl SqliteDb {
         }
 
         let wal_path = append_wal_suffix(db_path);
-        let wal_pages = if wal_path.is_file() {
-            load_wal_overlay(&wal_path, page_size).unwrap_or_default()
+        let (wal_file, wal_pages) = if wal_path.is_file() {
+            index_wal_overlay(&wal_path, page_size).unwrap_or((None, HashMap::new()))
         } else {
-            HashMap::new()
+            (None, HashMap::new())
         };
 
         Ok(Self {
@@ -117,16 +118,65 @@ impl SqliteDb {
             file_len,
             page_size,
             usable_size,
+            wal_file,
             wal_pages,
         })
     }
 
     pub fn read_table(&mut self, table_name: &str) -> Result<SqliteTableData, HttpError> {
-        let schema_rows = self.scan_table_btree(1)?;
+        let (root, columns) = self.lookup_table(table_name)?;
+        let mut rows = Vec::new();
+        self.scan_table_btree_with(root, None, |row| {
+            rows.push(std::mem::take(row));
+        })?;
+        Ok(SqliteTableData { columns, rows })
+    }
+
+    pub fn scan_table_projected<F>(
+        &mut self,
+        table_name: &str,
+        wanted_cols: &[&str],
+        mut on_row: F,
+    ) -> Result<Vec<String>, HttpError>
+    where
+        F: FnMut(&[SqlValue]),
+    {
+        self.scan_table_projected_with_schema(table_name, wanted_cols, |_, row| on_row(row))
+    }
+
+    pub fn scan_table_projected_with_schema<F>(
+        &mut self,
+        table_name: &str,
+        wanted_cols: &[&str],
+        mut on_row: F,
+    ) -> Result<Vec<String>, HttpError>
+    where
+        F: FnMut(&[String], &[SqlValue]),
+    {
+        let (root, columns) = self.lookup_table(table_name)?;
+        let mask: Option<Vec<bool>> = if columns.is_empty() {
+            None
+        } else {
+            Some(
+                columns
+                    .iter()
+                    .map(|c| wanted_cols.iter().any(|w| c.eq_ignore_ascii_case(w)))
+                    .collect(),
+            )
+        };
+        self.scan_table_btree_with(root, mask.as_deref(), |row| on_row(&columns, row))?;
+        Ok(columns)
+    }
+
+    fn lookup_table(&mut self, table_name: &str) -> Result<(u32, Vec<String>), HttpError> {
         let mut root_page: Option<u32> = None;
         let mut create_sql: Option<String> = None;
+        let schema_mask = [true, true, false, true, true];
 
-        for row in schema_rows {
+        self.scan_table_btree_with(1, Some(&schema_mask), |row| {
+            if root_page.is_some() {
+                return;
+            }
             let kind = row.first().and_then(SqlValue::as_str);
             let name = row.get(1).and_then(SqlValue::as_str);
             if kind == Some("table") && name.is_some_and(|n| n.eq_ignore_ascii_case(table_name)) {
@@ -135,9 +185,8 @@ impl SqliteDb {
                     .and_then(SqlValue::as_i64)
                     .and_then(|p| u32::try_from(p).ok());
                 create_sql = row.get(4).and_then(SqlValue::as_str).map(str::to_owned);
-                break;
             }
-        }
+        })?;
 
         let root = root_page.ok_or_else(|| {
             HttpError::BrowserCookies(format!("table '{table_name}' not found in SQLite schema"))
@@ -146,19 +195,22 @@ impl SqliteDb {
             .as_deref()
             .map(parse_create_table_columns)
             .unwrap_or_default();
-
-        let rows = self.scan_table_btree(root)?;
-        Ok(SqliteTableData { columns, rows })
+        Ok((root, columns))
     }
 
-    fn read_page(&mut self, page_num: u32) -> Result<Vec<u8>, HttpError> {
+    fn read_page_into(&mut self, page_num: u32, buf: &mut Vec<u8>) -> Result<(), HttpError> {
         if page_num == 0 {
             return Err(HttpError::BrowserCookies(
                 "SQLite page number cannot be 0".into(),
             ));
         }
-        if let Some(wal_buf) = self.wal_pages.get(&page_num) {
-            return Ok(wal_buf.clone());
+        buf.resize(self.page_size, 0);
+        if let Some(&wal_offset) = self.wal_pages.get(&page_num)
+            && let Some(wal_file) = self.wal_file.as_mut()
+        {
+            wal_file.seek(SeekFrom::Start(wal_offset))?;
+            wal_file.read_exact(buf)?;
+            return Ok(());
         }
         let offset = u64::from(page_num - 1) * (self.page_size as u64);
         if offset + (self.page_size as u64) > self.file_len {
@@ -166,160 +218,192 @@ impl SqliteDb {
                 "SQLite page {page_num} out of bounds"
             )));
         }
-        let mut buf = vec![0_u8; self.page_size];
         self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(&mut buf)?;
-        Ok(buf)
+        self.file.read_exact(buf)?;
+        Ok(())
     }
 
-    fn scan_table_btree(&mut self, root_page: u32) -> Result<Vec<Vec<SqlValue>>, HttpError> {
-        let mut rows = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-        self.collect_btree_page(root_page, &mut rows, &mut visited)?;
-        Ok(rows)
-    }
-
-    fn collect_btree_page(
+    fn scan_table_btree_with<F>(
         &mut self,
-        page_num: u32,
-        rows: &mut Vec<Vec<SqlValue>>,
-        visited: &mut std::collections::HashSet<u32>,
-    ) -> Result<(), HttpError> {
-        if !visited.insert(page_num) {
-            return Err(HttpError::BrowserCookies("cycle in SQLite B-tree".into()));
-        }
-        let page = self.read_page(page_num)?;
-        let hdr_off = if page_num == 1 { 100_usize } else { 0_usize };
-        if page.len() < hdr_off + 8 {
-            return Err(HttpError::BrowserCookies(
-                "truncated SQLite B-tree page header".into(),
-            ));
-        }
+        root_page: u32,
+        wanted_cols: Option<&[bool]>,
+        mut on_row: F,
+    ) -> Result<(), HttpError>
+    where
+        F: FnMut(&mut Vec<SqlValue>),
+    {
+        let mut stack = vec![root_page];
+        let mut visited = HashSet::new();
+        let mut page_buf = vec![0_u8; self.page_size];
+        let mut overflow_buf = Vec::new();
+        let mut ovf_page_buf = Vec::new();
+        let mut serial_types = Vec::new();
+        let mut row_buf = Vec::new();
 
-        let page_type = page[hdr_off];
-        let cell_count = usize::from(u16::from_be_bytes([page[hdr_off + 3], page[hdr_off + 4]]));
+        let max_local = self.usable_size.saturating_sub(35);
+        let min_local = ((self.usable_size.saturating_sub(12)) * 32 / 255).saturating_sub(23);
+        let usable_minus_4 = self.usable_size.saturating_sub(4);
 
-        match page_type {
-            0x05 => {
-                // Interior table B-tree: 12-byte header (rightmost child at +8..+12)
-                if page.len() < hdr_off + 12 + cell_count * 2 {
-                    return Err(HttpError::BrowserCookies(
-                        "truncated interior B-tree page".into(),
-                    ));
-                }
-                let ptr_base = hdr_off + 12;
-                for i in 0..cell_count {
-                    let cell_off = usize::from(u16::from_be_bytes([
-                        page[ptr_base + i * 2],
-                        page[ptr_base + i * 2 + 1],
-                    ]));
-                    if cell_off + 4 > page.len() {
-                        return Err(HttpError::BrowserCookies(
-                            "interior cell out of bounds".into(),
-                        ));
-                    }
-                    let left_child = u32::from_be_bytes([
-                        page[cell_off],
-                        page[cell_off + 1],
-                        page[cell_off + 2],
-                        page[cell_off + 3],
-                    ]);
-                    self.collect_btree_page(left_child, rows, visited)?;
-                }
-                let right_child = u32::from_be_bytes([
-                    page[hdr_off + 8],
-                    page[hdr_off + 9],
-                    page[hdr_off + 10],
-                    page[hdr_off + 11],
-                ]);
-                self.collect_btree_page(right_child, rows, visited)?;
+        while let Some(page_num) = stack.pop() {
+            if !visited.insert(page_num) {
+                return Err(HttpError::BrowserCookies("cycle in SQLite B-tree".into()));
             }
-            0x0D => {
-                // Leaf table B-tree: 8-byte header
-                let ptr_base = hdr_off + 8;
-                if page.len() < ptr_base + cell_count * 2 {
-                    return Err(HttpError::BrowserCookies(
-                        "truncated leaf B-tree cell array".into(),
-                    ));
-                }
-                let max_local = self.usable_size.saturating_sub(35);
-                let min_local =
-                    ((self.usable_size.saturating_sub(12)) * 32 / 255).saturating_sub(23);
+            self.read_page_into(page_num, &mut page_buf)?;
+            let hdr_off = if page_num == 1 { 100_usize } else { 0_usize };
+            if page_buf.len() < hdr_off + 8 {
+                return Err(HttpError::BrowserCookies(
+                    "truncated SQLite B-tree page header".into(),
+                ));
+            }
 
-                for i in 0..cell_count {
-                    let cell_off = usize::from(u16::from_be_bytes([
-                        page[ptr_base + i * 2],
-                        page[ptr_base + i * 2 + 1],
-                    ]));
-                    if cell_off >= page.len() {
+            let page_type = page_buf[hdr_off];
+            let cell_count = usize::from(u16::from_be_bytes([
+                page_buf[hdr_off + 3],
+                page_buf[hdr_off + 4],
+            ]));
+
+            match page_type {
+                0x05 => {
+                    // Interior table B-tree: 12-byte header (rightmost child at +8..+12)
+                    if page_buf.len() < hdr_off + 12 + cell_count * 2 {
                         return Err(HttpError::BrowserCookies(
-                            "leaf cell offset out of bounds".into(),
+                            "truncated interior B-tree page".into(),
                         ));
                     }
-                    let (payload_len_u, l1) = read_varint(&page[cell_off..])?;
-                    let (rowid, l2) = read_varint(&page[cell_off + l1..])?;
-                    let payload_len = usize::try_from(payload_len_u).map_err(|_| {
-                        HttpError::BrowserCookies("SQLite record exceeds addressable size".into())
-                    })?;
-                    let data_start = cell_off + l1 + l2;
+                    let right_child = u32::from_be_bytes([
+                        page_buf[hdr_off + 8],
+                        page_buf[hdr_off + 9],
+                        page_buf[hdr_off + 10],
+                        page_buf[hdr_off + 11],
+                    ]);
+                    // Push rightmost first so left-to-right order is preserved on LIFO pop.
+                    stack.push(right_child);
 
-                    let local_len = if payload_len <= max_local {
-                        payload_len
-                    } else {
-                        let k = min_local
-                            + ((payload_len - min_local)
-                                % self.usable_size.saturating_sub(4).max(1));
-                        if k <= max_local { k } else { min_local }
-                    };
-
-                    if data_start + local_len > page.len() {
-                        return Err(HttpError::BrowserCookies(
-                            "leaf cell payload truncated".into(),
-                        ));
-                    }
-
-                    let mut full_payload = Vec::with_capacity(payload_len);
-                    full_payload.extend_from_slice(&page[data_start..data_start + local_len]);
-
-                    if local_len < payload_len {
-                        if data_start + local_len + 4 > page.len() {
+                    let ptr_base = hdr_off + 12;
+                    for i in (0..cell_count).rev() {
+                        let cell_off = usize::from(u16::from_be_bytes([
+                            page_buf[ptr_base + i * 2],
+                            page_buf[ptr_base + i * 2 + 1],
+                        ]));
+                        if cell_off + 4 > page_buf.len() {
                             return Err(HttpError::BrowserCookies(
-                                "missing overflow page pointer".into(),
+                                "interior cell out of bounds".into(),
                             ));
                         }
-                        let mut ovf_page = u32::from_be_bytes([
-                            page[data_start + local_len],
-                            page[data_start + local_len + 1],
-                            page[data_start + local_len + 2],
-                            page[data_start + local_len + 3],
+                        let left_child = u32::from_be_bytes([
+                            page_buf[cell_off],
+                            page_buf[cell_off + 1],
+                            page_buf[cell_off + 2],
+                            page_buf[cell_off + 3],
                         ]);
-                        let mut ovf_hops = 0_usize;
-                        while full_payload.len() < payload_len && ovf_page != 0 {
-                            ovf_hops += 1;
-                            if ovf_hops > 4096 {
-                                return Err(HttpError::BrowserCookies(
-                                    "overflow chain limit exceeded".into(),
-                                ));
-                            }
-                            let ovf = self.read_page(ovf_page)?;
-                            let next_ovf = u32::from_be_bytes([ovf[0], ovf[1], ovf[2], ovf[3]]);
-                            let chunk_cap = self.usable_size.saturating_sub(4);
-                            let remaining = payload_len - full_payload.len();
-                            let take = remaining.min(chunk_cap);
-                            full_payload.extend_from_slice(&ovf[4..4 + take]);
-                            ovf_page = next_ovf;
-                        }
-                    }
-
-                    if let Ok(row) = decode_record(&full_payload, rowid) {
-                        rows.push(row);
+                        stack.push(left_child);
                     }
                 }
-            }
-            _ => {
-                return Err(HttpError::BrowserCookies(format!(
-                    "unexpected SQLite page type 0x{page_type:02X}"
-                )));
+                0x0D => {
+                    // Leaf table B-tree: 8-byte header
+                    let ptr_base = hdr_off + 8;
+                    if page_buf.len() < ptr_base + cell_count * 2 {
+                        return Err(HttpError::BrowserCookies(
+                            "truncated leaf B-tree cell array".into(),
+                        ));
+                    }
+
+                    for i in 0..cell_count {
+                        let cell_off = usize::from(u16::from_be_bytes([
+                            page_buf[ptr_base + i * 2],
+                            page_buf[ptr_base + i * 2 + 1],
+                        ]));
+                        if cell_off >= page_buf.len() {
+                            return Err(HttpError::BrowserCookies(
+                                "leaf cell offset out of bounds".into(),
+                            ));
+                        }
+                        let (payload_len_u, l1) = read_varint(&page_buf[cell_off..])?;
+                        let (rowid, l2) = read_varint(&page_buf[cell_off + l1..])?;
+                        let payload_len = usize::try_from(payload_len_u).map_err(|_| {
+                            HttpError::BrowserCookies(
+                                "SQLite record exceeds addressable size".into(),
+                            )
+                        })?;
+                        let data_start = cell_off + l1 + l2;
+
+                        let local_len = if payload_len <= max_local {
+                            payload_len
+                        } else {
+                            let k = min_local + ((payload_len - min_local) % usable_minus_4.max(1));
+                            if k <= max_local { k } else { min_local }
+                        };
+
+                        if data_start + local_len > page_buf.len() {
+                            return Err(HttpError::BrowserCookies(
+                                "leaf cell payload truncated".into(),
+                            ));
+                        }
+
+                        let decoded = if local_len == payload_len {
+                            decode_record_into(
+                                &page_buf[data_start..data_start + local_len],
+                                rowid,
+                                wanted_cols,
+                                &mut serial_types,
+                                &mut row_buf,
+                            )
+                        } else {
+                            if data_start + local_len + 4 > page_buf.len() {
+                                return Err(HttpError::BrowserCookies(
+                                    "missing overflow page pointer".into(),
+                                ));
+                            }
+                            overflow_buf.clear();
+                            overflow_buf
+                                .reserve(payload_len.saturating_sub(overflow_buf.capacity()));
+                            overflow_buf
+                                .extend_from_slice(&page_buf[data_start..data_start + local_len]);
+                            let mut ovf_page = u32::from_be_bytes([
+                                page_buf[data_start + local_len],
+                                page_buf[data_start + local_len + 1],
+                                page_buf[data_start + local_len + 2],
+                                page_buf[data_start + local_len + 3],
+                            ]);
+                            let mut ovf_hops = 0_usize;
+                            while overflow_buf.len() < payload_len && ovf_page != 0 {
+                                ovf_hops += 1;
+                                if ovf_hops > 4096 {
+                                    return Err(HttpError::BrowserCookies(
+                                        "overflow chain limit exceeded".into(),
+                                    ));
+                                }
+                                self.read_page_into(ovf_page, &mut ovf_page_buf)?;
+                                let next_ovf = u32::from_be_bytes([
+                                    ovf_page_buf[0],
+                                    ovf_page_buf[1],
+                                    ovf_page_buf[2],
+                                    ovf_page_buf[3],
+                                ]);
+                                let remaining = payload_len - overflow_buf.len();
+                                let take = remaining.min(usable_minus_4);
+                                overflow_buf.extend_from_slice(&ovf_page_buf[4..4 + take]);
+                                ovf_page = next_ovf;
+                            }
+                            decode_record_into(
+                                &overflow_buf,
+                                rowid,
+                                wanted_cols,
+                                &mut serial_types,
+                                &mut row_buf,
+                            )
+                        };
+
+                        if decoded.is_ok() {
+                            on_row(&mut row_buf);
+                        }
+                    }
+                }
+                _ => {
+                    return Err(HttpError::BrowserCookies(format!(
+                        "unexpected SQLite page type 0x{page_type:02X}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -332,45 +416,60 @@ fn append_wal_suffix(db_path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
-fn load_wal_overlay(wal_path: &Path, expected_page_size: usize) -> Option<HashMap<u32, Vec<u8>>> {
-    let bytes = std::fs::read(wal_path).ok()?;
-    if bytes.len() < 32 {
+fn index_wal_overlay(
+    wal_path: &Path,
+    expected_page_size: usize,
+) -> Option<(Option<File>, HashMap<u32, u64>)> {
+    let file = File::open(wal_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 32 {
         return None;
     }
-    let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let mut reader = BufReader::new(file);
+    let mut hdr = [0_u8; 32];
+    reader.read_exact(&mut hdr).ok()?;
+    let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     if magic != 0x377F_0682 && magic != 0x377F_0683 {
         return None;
     }
-    let wal_ps = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let wal_ps = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
     if wal_ps != expected_page_size {
         return None;
     }
-    let salt1 = &bytes[16..20];
-    let salt2 = &bytes[20..24];
+    let salt1 = [hdr[16], hdr[17], hdr[18], hdr[19]];
+    let salt2 = [hdr[20], hdr[21], hdr[22], hdr[23]];
 
-    let frame_size = 24 + expected_page_size;
+    let frame_size = 24_u64 + (expected_page_size as u64);
     let mut map = HashMap::new();
-    let mut uncommitted: Vec<(u32, Vec<u8>)> = Vec::new();
-    let mut pos = 32_usize;
+    let mut uncommitted: Vec<(u32, u64)> = Vec::new();
+    let mut pos = 32_u64;
+    let mut fh = [0_u8; 24];
 
-    while pos + frame_size <= bytes.len() {
-        let fh = &bytes[pos..pos + 24];
-        if &fh[8..12] != salt1 || &fh[12..16] != salt2 {
+    while pos + frame_size <= file_len {
+        reader.read_exact(&mut fh).ok()?;
+        if fh[8..12] != salt1 || fh[12..16] != salt2 {
             break;
         }
         let pgno = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]);
         let db_size_after_commit = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
-        let page_data = bytes[pos + 24..pos + frame_size].to_vec();
-        uncommitted.push((pgno, page_data));
+        let data_offset = pos + 24;
+        uncommitted.push((pgno, data_offset));
         if db_size_after_commit > 0 {
-            for (p, data) in uncommitted.drain(..) {
-                map.insert(p, data);
+            for (p, off) in uncommitted.drain(..) {
+                map.insert(p, off);
             }
         }
+        reader
+            .seek_relative(i64::try_from(expected_page_size).ok()?)
+            .ok()?;
         pos += frame_size;
     }
 
-    Some(map)
+    if map.is_empty() {
+        Some((None, map))
+    } else {
+        Some((Some(reader.into_inner()), map))
+    }
 }
 
 fn read_varint(buf: &[u8]) -> Result<(u64, usize), HttpError> {
@@ -388,7 +487,13 @@ fn read_varint(buf: &[u8]) -> Result<(u64, usize), HttpError> {
     Err(HttpError::BrowserCookies("truncated SQLite varint".into()))
 }
 
-fn decode_record(payload: &[u8], _rowid: u64) -> Result<Vec<SqlValue>, HttpError> {
+fn decode_record_into(
+    payload: &[u8],
+    _rowid: u64,
+    wanted_cols: Option<&[bool]>,
+    serial_types: &mut Vec<u64>,
+    values: &mut Vec<SqlValue>,
+) -> Result<(), HttpError> {
     let (hdr_len_u, mut hdr_pos) = read_varint(payload)?;
     let hdr_len = usize::try_from(hdr_len_u)
         .map_err(|_| HttpError::BrowserCookies("invalid SQLite record header length".into()))?;
@@ -398,7 +503,7 @@ fn decode_record(payload: &[u8], _rowid: u64) -> Result<Vec<SqlValue>, HttpError
         ));
     }
 
-    let mut serial_types = Vec::new();
+    serial_types.clear();
     while hdr_pos < hdr_len {
         let (st, n) = read_varint(&payload[hdr_pos..hdr_len])?;
         serial_types.push(st);
@@ -406,9 +511,13 @@ fn decode_record(payload: &[u8], _rowid: u64) -> Result<Vec<SqlValue>, HttpError
     }
 
     let mut data_pos = hdr_len;
-    let mut values = Vec::with_capacity(serial_types.len());
+    values.clear();
+    if values.capacity() < serial_types.len() {
+        values.reserve(serial_types.len() - values.capacity());
+    }
 
-    for st in serial_types {
+    for (col_idx, &st) in serial_types.iter().enumerate() {
+        let wanted = wanted_cols.is_none_or(|mask| mask.get(col_idx).copied().unwrap_or(false));
         let val = match st {
             0 => SqlValue::Null,
             1 => {
@@ -456,19 +565,27 @@ fn decode_record(payload: &[u8], _rowid: u64) -> Result<Vec<SqlValue>, HttpError
             n if n >= 12 && n % 2 == 0 => {
                 let len = usize::try_from((n - 12) / 2).unwrap_or(0);
                 let slice = take_slice(payload, &mut data_pos, len)?;
-                SqlValue::Blob(slice.to_vec())
+                if wanted {
+                    SqlValue::Blob(slice.to_vec())
+                } else {
+                    SqlValue::Null
+                }
             }
             n if n >= 13 => {
                 let len = usize::try_from((n - 13) / 2).unwrap_or(0);
                 let slice = take_slice(payload, &mut data_pos, len)?;
-                SqlValue::Text(String::from_utf8_lossy(slice).into_owned())
+                if wanted {
+                    SqlValue::Text(String::from_utf8_lossy(slice).into_owned())
+                } else {
+                    SqlValue::Null
+                }
             }
             _ => SqlValue::Null,
         };
         values.push(val);
     }
 
-    Ok(values)
+    Ok(())
 }
 
 fn take_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], HttpError> {

@@ -121,9 +121,8 @@ fn compare_by_field(a: &Format, b: &Format, field: &SortField) -> Ordering {
             .cmp(&a.effective_filesize().unwrap_or(0)),
         "ext" => {
             if let Some(target) = &field.target {
-                let prefs: Vec<&str> = target.split(':').collect();
-                let ra = preferred_index(a.ext.as_str(), &prefs);
-                let rb = preferred_index(b.ext.as_str(), &prefs);
+                let ra = preferred_index(a.ext.as_str(), target);
+                let rb = preferred_index(b.ext.as_str(), target);
                 ra.cmp(&rb)
             } else {
                 ext_rank(&b.ext).cmp(&ext_rank(&a.ext))
@@ -131,9 +130,8 @@ fn compare_by_field(a: &Format, b: &Format, field: &SortField) -> Ordering {
         }
         "vcodec" => {
             if let Some(target) = &field.target {
-                let prefs: Vec<&str> = target.split(':').collect();
-                let ra = preferred_prefix_index(a.vcodec.as_deref().unwrap_or(""), &prefs);
-                let rb = preferred_prefix_index(b.vcodec.as_deref().unwrap_or(""), &prefs);
+                let ra = preferred_prefix_index(a.vcodec.as_deref().unwrap_or(""), target);
+                let rb = preferred_prefix_index(b.vcodec.as_deref().unwrap_or(""), target);
                 ra.cmp(&rb)
             } else {
                 vcodec_rank(b.vcodec.as_deref()).cmp(&vcodec_rank(a.vcodec.as_deref()))
@@ -141,9 +139,8 @@ fn compare_by_field(a: &Format, b: &Format, field: &SortField) -> Ordering {
         }
         "acodec" => {
             if let Some(target) = &field.target {
-                let prefs: Vec<&str> = target.split(':').collect();
-                let ra = preferred_prefix_index(a.acodec.as_deref().unwrap_or(""), &prefs);
-                let rb = preferred_prefix_index(b.acodec.as_deref().unwrap_or(""), &prefs);
+                let ra = preferred_prefix_index(a.acodec.as_deref().unwrap_or(""), target);
+                let rb = preferred_prefix_index(b.acodec.as_deref().unwrap_or(""), target);
                 ra.cmp(&rb)
             } else {
                 acodec_rank(b.acodec.as_deref()).cmp(&acodec_rank(a.acodec.as_deref()))
@@ -157,18 +154,23 @@ fn compare_by_field(a: &Format, b: &Format, field: &SortField) -> Ordering {
     }
 }
 
-fn preferred_index(val: &str, prefs: &[&str]) -> usize {
-    prefs
-        .iter()
+#[inline]
+fn starts_with_ignore_ascii_case(val: &str, prefix: &str) -> bool {
+    val.len() >= prefix.len()
+        && val.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn preferred_index(val: &str, target: &str) -> usize {
+    target
+        .split(':')
         .position(|p| val.eq_ignore_ascii_case(p))
         .unwrap_or(usize::MAX)
 }
 
-fn preferred_prefix_index(val: &str, prefs: &[&str]) -> usize {
-    let lower = val.to_ascii_lowercase();
-    prefs
-        .iter()
-        .position(|p| lower.starts_with(&p.to_ascii_lowercase()))
+fn preferred_prefix_index(val: &str, target: &str) -> usize {
+    target
+        .split(':')
+        .position(|p| starts_with_ignore_ascii_case(val, p))
         .unwrap_or(usize::MAX)
 }
 
@@ -183,25 +185,25 @@ fn cmp_opt_f64_desc(a: Option<f64>, b: Option<f64>) -> Ordering {
 
 #[must_use]
 pub fn vcodec_rank(codec: Option<&str>) -> u8 {
-    let Some(c) = codec.map(str::to_ascii_lowercase) else {
+    let Some(c) = codec else {
         return 0;
     };
-    if c == "none" {
+    if c.eq_ignore_ascii_case("none") {
         return 0;
     }
-    if c.starts_with("av01") || c.starts_with("av1") {
+    if starts_with_ignore_ascii_case(c, "av01") || starts_with_ignore_ascii_case(c, "av1") {
         50
-    } else if c.starts_with("vp9") || c.starts_with("vp09") {
+    } else if starts_with_ignore_ascii_case(c, "vp9") || starts_with_ignore_ascii_case(c, "vp09") {
         40
-    } else if c.starts_with("hev1")
-        || c.starts_with("hvc1")
-        || c.starts_with("h265")
-        || c.starts_with("hevc")
+    } else if starts_with_ignore_ascii_case(c, "hev1")
+        || starts_with_ignore_ascii_case(c, "hvc1")
+        || starts_with_ignore_ascii_case(c, "h265")
+        || starts_with_ignore_ascii_case(c, "hevc")
     {
         35
-    } else if c.starts_with("avc1") || c.starts_with("h264") {
+    } else if starts_with_ignore_ascii_case(c, "avc1") || starts_with_ignore_ascii_case(c, "h264") {
         30
-    } else if c.starts_with("vp8") {
+    } else if starts_with_ignore_ascii_case(c, "vp8") {
         20
     } else {
         10
@@ -210,19 +212,19 @@ pub fn vcodec_rank(codec: Option<&str>) -> u8 {
 
 #[must_use]
 pub fn acodec_rank(codec: Option<&str>) -> u8 {
-    let Some(c) = codec.map(str::to_ascii_lowercase) else {
+    let Some(c) = codec else {
         return 0;
     };
-    if c == "none" {
+    if c.eq_ignore_ascii_case("none") {
         return 0;
     }
-    if c.starts_with("opus") {
+    if starts_with_ignore_ascii_case(c, "opus") {
         50
-    } else if c.starts_with("mp4a") || c.starts_with("aac") {
+    } else if starts_with_ignore_ascii_case(c, "mp4a") || starts_with_ignore_ascii_case(c, "aac") {
         40
-    } else if c.starts_with("vorbis") {
+    } else if starts_with_ignore_ascii_case(c, "vorbis") {
         30
-    } else if c.starts_with("mp3") {
+    } else if starts_with_ignore_ascii_case(c, "mp3") {
         20
     } else {
         10
@@ -231,11 +233,14 @@ pub fn acodec_rank(codec: Option<&str>) -> u8 {
 
 #[must_use]
 pub fn ext_rank(ext: &str) -> u8 {
-    match ext.to_ascii_lowercase().as_str() {
-        "mp4" | "m4a" => 40,
-        "webm" => 30,
-        "mkv" => 20,
-        _ => 10,
+    if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("m4a") {
+        40
+    } else if ext.eq_ignore_ascii_case("webm") {
+        30
+    } else if ext.eq_ignore_ascii_case("mkv") {
+        20
+    } else {
+        10
     }
 }
 

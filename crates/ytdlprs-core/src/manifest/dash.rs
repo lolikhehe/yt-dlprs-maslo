@@ -1,9 +1,12 @@
+use std::fmt::Write as _;
+
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::CoreError;
+use crate::manifest::hls::{is_simple_relative_uri, url_dir_prefix};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashSegment {
@@ -56,8 +59,37 @@ struct AdaptationContext {
     mime_type: Option<String>,
     codecs: Option<String>,
     language: Option<String>,
-    base_url: Option<String>,
+    base_url: Option<Url>,
     segment_template: Option<SegmentTemplate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tag {
+    Mpd,
+    Period,
+    AdaptationSet,
+    Representation,
+    SegmentTemplate,
+    SegmentList,
+    SegmentBase,
+    BaseUrl,
+    Other,
+}
+
+impl Tag {
+    fn from_local(name: &str) -> Self {
+        match name {
+            "MPD" => Self::Mpd,
+            "Period" => Self::Period,
+            "AdaptationSet" => Self::AdaptationSet,
+            "Representation" => Self::Representation,
+            "SegmentTemplate" => Self::SegmentTemplate,
+            "SegmentList" => Self::SegmentList,
+            "SegmentBase" => Self::SegmentBase,
+            "BaseURL" => Self::BaseUrl,
+            _ => Self::Other,
+        }
+    }
 }
 
 pub fn parse_dash_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreError> {
@@ -70,14 +102,14 @@ pub fn parse_dash_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreErr
 
     let mut manifest = DashManifest::default();
     let mut buf = Vec::new();
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<Tag> = Vec::with_capacity(16);
 
-    let mut mpd_base_url: Option<String> = None;
-    let mut period_base_url: Option<String> = None;
+    let mut mpd_eff_base = mpd_base.clone();
+    let mut period_eff_base: Option<Url> = None;
     let mut period_template: Option<SegmentTemplate> = None;
     let mut adaptation: Option<AdaptationContext> = None;
     let mut current_rep: Option<DashRepresentation> = None;
-    let mut rep_base_url: Option<String> = None;
+    let mut rep_eff_base: Option<Url> = None;
     let mut rep_template: Option<SegmentTemplate> = None;
     let mut active_template: Option<SegmentTemplate> = None;
     let mut segment_list_urls: Vec<DashSegment> = Vec::new();
@@ -87,12 +119,14 @@ pub fn parse_dash_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreErr
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
-                let name = local_name(e.name().as_ref());
-                stack.push(name.clone());
-                match name.as_str() {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                let tag = Tag::from_local(name);
+                stack.push(tag);
+                match name {
                     "MPD" => parse_mpd_attrs(e, &mut manifest),
                     "Period" => {
-                        period_base_url = None;
+                        period_eff_base = None;
                         period_template = None;
                     }
                     "AdaptationSet" => {
@@ -100,7 +134,7 @@ pub fn parse_dash_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreErr
                     }
                     "Representation" => {
                         current_rep = Some(parse_rep_attrs(e, adaptation.as_ref()));
-                        rep_base_url = None;
+                        rep_eff_base = None;
                         rep_template = None;
                         segment_list_urls.clear();
                         segment_list_init = None;
@@ -116,61 +150,61 @@ pub fn parse_dash_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreErr
                         }
                     }
                     "Initialization" => {
+                        let effective = current_effective_base(
+                            &mpd_eff_base,
+                            period_eff_base.as_ref(),
+                            adaptation.as_ref().and_then(|a| a.base_url.as_ref()),
+                            rep_eff_base.as_ref(),
+                        );
                         handle_initialization(
                             e,
                             &stack,
-                            &mpd_base,
-                            mpd_base_url.as_deref(),
-                            period_base_url.as_deref(),
-                            adaptation.as_ref(),
-                            rep_base_url.as_deref(),
+                            effective,
                             &mut segment_list_init,
                             &mut current_rep,
                         )?;
                     }
                     "SegmentURL" => {
-                        if let Some(media) = attr_str(e, b"media") {
-                            let effective = effective_base(
-                                &mpd_base,
-                                mpd_base_url.as_deref(),
-                                period_base_url.as_deref(),
-                                adaptation.as_ref().and_then(|a| a.base_url.as_deref()),
-                                rep_base_url.as_deref(),
-                            )?;
-                            let url = effective.join(&media).map(String::from).map_err(|err| {
-                                CoreError::ManifestParse(format!(
-                                    "invalid DASH SegmentURL '{media}': {err}"
-                                ))
-                            })?;
-                            let byte_range =
-                                attr_str(e, b"mediaRange").and_then(|r| parse_range(&r));
-                            segment_list_urls.push(DashSegment { url, byte_range });
-                        }
+                        let effective = current_effective_base(
+                            &mpd_eff_base,
+                            period_eff_base.as_ref(),
+                            adaptation.as_ref().and_then(|a| a.base_url.as_ref()),
+                            rep_eff_base.as_ref(),
+                        );
+                        handle_segment_url(e, effective, &mut segment_list_urls)?;
                     }
                     "BaseURL" => in_base_url = true,
                     _ => {}
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                let name = local_name(e.name().as_ref());
-                match name.as_str() {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                match name {
                     "MPD" => parse_mpd_attrs(e, &mut manifest),
                     "Representation" => {
                         let mut rep = parse_rep_attrs(e, adaptation.as_ref());
+                        let effective = current_effective_base(
+                            &mpd_eff_base,
+                            period_eff_base.as_ref(),
+                            adaptation.as_ref().and_then(|a| a.base_url.as_ref()),
+                            None,
+                        );
+                        let has_explicit_base =
+                            adaptation.as_ref().is_some_and(|a| a.base_url.is_some());
+                        let mut empty_list = Vec::new();
+                        let mut empty_init = None;
                         finalize_representation(
                             &mut rep,
                             &manifest,
-                            &mpd_base,
-                            mpd_base_url.as_deref(),
-                            period_base_url.as_deref(),
-                            adaptation.as_ref(),
-                            None,
+                            effective,
+                            has_explicit_base,
                             adaptation
                                 .as_ref()
                                 .and_then(|a| a.segment_template.as_ref())
                                 .or(period_template.as_ref()),
-                            &[],
-                            None,
+                            &mut empty_list,
+                            &mut empty_init,
                         )?;
                         manifest.representations.push(rep);
                     }
@@ -192,91 +226,115 @@ pub fn parse_dash_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreErr
                         }
                     }
                     "Initialization" => {
+                        let effective = current_effective_base(
+                            &mpd_eff_base,
+                            period_eff_base.as_ref(),
+                            adaptation.as_ref().and_then(|a| a.base_url.as_ref()),
+                            rep_eff_base.as_ref(),
+                        );
                         handle_initialization(
                             e,
                             &stack,
-                            &mpd_base,
-                            mpd_base_url.as_deref(),
-                            period_base_url.as_deref(),
-                            adaptation.as_ref(),
-                            rep_base_url.as_deref(),
+                            effective,
                             &mut segment_list_init,
                             &mut current_rep,
                         )?;
                     }
                     "SegmentURL" => {
-                        if let Some(media) = attr_str(e, b"media") {
-                            let effective = effective_base(
-                                &mpd_base,
-                                mpd_base_url.as_deref(),
-                                period_base_url.as_deref(),
-                                adaptation.as_ref().and_then(|a| a.base_url.as_deref()),
-                                rep_base_url.as_deref(),
-                            )?;
-                            let url = effective.join(&media).map(String::from).map_err(|err| {
-                                CoreError::ManifestParse(format!(
-                                    "invalid DASH SegmentURL '{media}': {err}"
-                                ))
-                            })?;
-                            let byte_range =
-                                attr_str(e, b"mediaRange").and_then(|r| parse_range(&r));
-                            segment_list_urls.push(DashSegment { url, byte_range });
-                        }
+                        let effective = current_effective_base(
+                            &mpd_eff_base,
+                            period_eff_base.as_ref(),
+                            adaptation.as_ref().and_then(|a| a.base_url.as_ref()),
+                            rep_eff_base.as_ref(),
+                        );
+                        handle_segment_url(e, effective, &mut segment_list_urls)?;
                     }
                     _ => {}
                 }
             }
             Ok(Event::Text(ref t)) => {
                 if in_base_url {
-                    let text = t
+                    let unescaped = t
                         .unescape()
-                        .map_err(|e| CoreError::ManifestParse(e.to_string()))?
-                        .trim()
-                        .to_owned();
+                        .map_err(|e| CoreError::ManifestParse(e.to_string()))?;
+                    let text = unescaped.trim();
                     if !text.is_empty() {
-                        match stack.iter().nth_back(1).map(String::as_str) {
-                            Some("MPD") => mpd_base_url = Some(text),
-                            Some("Period") => period_base_url = Some(text),
-                            Some("AdaptationSet") => {
+                        match stack.iter().nth_back(1).copied() {
+                            Some(Tag::Mpd) => {
+                                mpd_eff_base = mpd_base.join(text).map_err(|e| {
+                                    CoreError::ManifestParse(format!(
+                                        "invalid DASH BaseURL '{text}': {e}"
+                                    ))
+                                })?;
+                            }
+                            Some(Tag::Period) => {
+                                period_eff_base = Some(mpd_eff_base.join(text).map_err(|e| {
+                                    CoreError::ManifestParse(format!(
+                                        "invalid DASH BaseURL '{text}': {e}"
+                                    ))
+                                })?);
+                            }
+                            Some(Tag::AdaptationSet) => {
                                 if let Some(a) = adaptation.as_mut() {
-                                    a.base_url = Some(text);
+                                    let parent = period_eff_base.as_ref().unwrap_or(&mpd_eff_base);
+                                    a.base_url = Some(parent.join(text).map_err(|e| {
+                                        CoreError::ManifestParse(format!(
+                                            "invalid DASH BaseURL '{text}': {e}"
+                                        ))
+                                    })?);
                                 }
                             }
-                            Some("Representation") => rep_base_url = Some(text),
+                            Some(Tag::Representation) => {
+                                let parent = adaptation
+                                    .as_ref()
+                                    .and_then(|a| a.base_url.as_ref())
+                                    .or(period_eff_base.as_ref())
+                                    .unwrap_or(&mpd_eff_base);
+                                rep_eff_base = Some(parent.join(text).map_err(|e| {
+                                    CoreError::ManifestParse(format!(
+                                        "invalid DASH BaseURL '{text}': {e}"
+                                    ))
+                                })?);
+                            }
                             _ => {}
                         }
                     }
                 }
             }
             Ok(Event::End(ref e)) => {
-                let name = local_name(e.name().as_ref());
-                match name.as_str() {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                match name {
                     "BaseURL" => in_base_url = false,
                     "SegmentTemplate" => {
                         if let Some(tmpl) = active_template.take() {
-                            let parent = stack.iter().nth_back(1).map(String::as_str);
-                            match parent {
-                                Some("Period") => period_template = Some(tmpl),
-                                Some("AdaptationSet") => {
+                            match stack.iter().nth_back(1).copied() {
+                                Some(Tag::Period) => period_template = Some(tmpl),
+                                Some(Tag::AdaptationSet) => {
                                     if let Some(a) = adaptation.as_mut() {
                                         a.segment_template = Some(tmpl);
                                     }
                                 }
-                                Some("Representation") => rep_template = Some(tmpl),
+                                Some(Tag::Representation) => rep_template = Some(tmpl),
                                 _ => {}
                             }
                         }
                     }
                     "Representation" => {
                         if let Some(mut rep) = current_rep.take() {
+                            let effective = current_effective_base(
+                                &mpd_eff_base,
+                                period_eff_base.as_ref(),
+                                adaptation.as_ref().and_then(|a| a.base_url.as_ref()),
+                                rep_eff_base.as_ref(),
+                            );
+                            let has_explicit_base = rep_eff_base.is_some()
+                                || adaptation.as_ref().is_some_and(|a| a.base_url.is_some());
                             finalize_representation(
                                 &mut rep,
                                 &manifest,
-                                &mpd_base,
-                                mpd_base_url.as_deref(),
-                                period_base_url.as_deref(),
-                                adaptation.as_ref(),
-                                rep_base_url.as_deref(),
+                                effective,
+                                has_explicit_base,
                                 rep_template
                                     .as_ref()
                                     .or_else(|| {
@@ -285,8 +343,8 @@ pub fn parse_dash_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreErr
                                             .and_then(|a| a.segment_template.as_ref())
                                     })
                                     .or(period_template.as_ref()),
-                                &segment_list_urls,
-                                segment_list_init.as_ref(),
+                                &mut segment_list_urls,
+                                &mut segment_list_init,
                             )?;
                             manifest.representations.push(rep);
                         }
@@ -310,44 +368,91 @@ pub fn parse_dash_mpd(xml: &str, base_url: &str) -> Result<DashManifest, CoreErr
     Ok(manifest)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn current_effective_base<'a>(
+    mpd: &'a Url,
+    period: Option<&'a Url>,
+    adapt: Option<&'a Url>,
+    rep: Option<&'a Url>,
+) -> &'a Url {
+    rep.or(adapt).or(period).unwrap_or(mpd)
+}
+
+fn resolve_dash_url(
+    effective: &Url,
+    base_prefix: Option<&str>,
+    relative: &str,
+) -> Result<String, CoreError> {
+    if let Some(prefix) = base_prefix
+        && is_simple_relative_uri(relative)
+    {
+        let mut out = String::with_capacity(prefix.len() + relative.len());
+        out.push_str(prefix);
+        out.push_str(relative);
+        return Ok(out);
+    }
+    effective
+        .join(relative)
+        .map(String::from)
+        .map_err(|err| CoreError::ManifestParse(format!("invalid DASH URL '{relative}': {err}")))
+}
+
+fn handle_segment_url(
+    e: &BytesStart<'_>,
+    effective: &Url,
+    segment_list_urls: &mut Vec<DashSegment>,
+) -> Result<(), CoreError> {
+    let mut media_val: Option<String> = None;
+    let mut byte_range: Option<(u64, u64)> = None;
+    for attr in e.attributes().flatten() {
+        let Ok(v) = std::str::from_utf8(attr.value.as_ref()) else {
+            continue;
+        };
+        match attr.key.as_ref() {
+            b"media" => media_val = Some(v.to_owned()),
+            b"mediaRange" => byte_range = parse_range(v),
+            _ => {}
+        }
+    }
+    if let Some(media) = media_val {
+        let base_prefix = url_dir_prefix(effective);
+        let url = resolve_dash_url(effective, base_prefix, &media)?;
+        segment_list_urls.push(DashSegment { url, byte_range });
+    }
+    Ok(())
+}
+
 fn handle_initialization(
     e: &BytesStart<'_>,
-    stack: &[String],
-    mpd_base: &Url,
-    mpd_base_url: Option<&str>,
-    period_base_url: Option<&str>,
-    adaptation: Option<&AdaptationContext>,
-    rep_base_url: Option<&str>,
+    stack: &[Tag],
+    effective: &Url,
     segment_list_init: &mut Option<(String, Option<(u64, u64)>)>,
     current_rep: &mut Option<DashRepresentation>,
 ) -> Result<(), CoreError> {
-    let range = attr_str(e, b"range").and_then(|r| parse_range(&r));
-    let source = attr_str(e, b"sourceURL");
-    let effective = effective_base(
-        mpd_base,
-        mpd_base_url,
-        period_base_url,
-        adaptation.and_then(|a| a.base_url.as_deref()),
-        rep_base_url,
-    )?;
+    let mut range: Option<(u64, u64)> = None;
+    let mut source: Option<String> = None;
+    for attr in e.attributes().flatten() {
+        let Ok(v) = std::str::from_utf8(attr.value.as_ref()) else {
+            continue;
+        };
+        match attr.key.as_ref() {
+            b"range" => range = parse_range(v),
+            b"sourceURL" => source = Some(v.to_owned()),
+            _ => {}
+        }
+    }
+    let base_prefix = url_dir_prefix(effective);
 
-    if stack.iter().any(|s| s == "SegmentList") {
+    if stack.contains(&Tag::SegmentList) {
         if let Some(src) = source {
-            let url = effective
-                .join(&src)
-                .map(String::from)
-                .map_err(|err| CoreError::ManifestParse(err.to_string()))?;
+            let url = resolve_dash_url(effective, base_prefix, &src)?;
             *segment_list_init = Some((url, range));
         }
-    } else if stack.iter().any(|s| s == "SegmentBase")
+    } else if stack.contains(&Tag::SegmentBase)
         && let Some(rep) = current_rep.as_mut()
     {
         if let Some(src) = source {
-            let url = effective
-                .join(&src)
-                .map(String::from)
-                .map_err(|err| CoreError::ManifestParse(err.to_string()))?;
+            let url = resolve_dash_url(effective, base_prefix, &src)?;
             rep.init_url = Some(url);
         }
         rep.init_byte_range = range;
@@ -356,67 +461,75 @@ fn handle_initialization(
 }
 
 fn assign_template(
-    stack: &[String],
+    stack: &[Tag],
     tmpl: SegmentTemplate,
     period_template: &mut Option<SegmentTemplate>,
     adaptation: &mut Option<AdaptationContext>,
     rep_template: &mut Option<SegmentTemplate>,
 ) {
-    match stack.last().map(String::as_str) {
-        Some("Period") => *period_template = Some(tmpl),
-        Some("AdaptationSet") => {
+    match stack.last().copied() {
+        Some(Tag::Period) => *period_template = Some(tmpl),
+        Some(Tag::AdaptationSet) => {
             if let Some(a) = adaptation.as_mut() {
                 a.segment_template = Some(tmpl);
             }
         }
-        Some("Representation") => *rep_template = Some(tmpl),
+        Some(Tag::Representation) => *rep_template = Some(tmpl),
         _ => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_representation(
     rep: &mut DashRepresentation,
     manifest: &DashManifest,
-    mpd_base: &Url,
-    mpd_base_url: Option<&str>,
-    period_base_url: Option<&str>,
-    adaptation: Option<&AdaptationContext>,
-    rep_base_url: Option<&str>,
+    effective: &Url,
+    has_explicit_base: bool,
     template: Option<&SegmentTemplate>,
-    segment_list_urls: &[DashSegment],
-    segment_list_init: Option<&(String, Option<(u64, u64)>)>,
+    segment_list_urls: &mut Vec<DashSegment>,
+    segment_list_init: &mut Option<(String, Option<(u64, u64)>)>,
 ) -> Result<(), CoreError> {
-    let effective = effective_base(
-        mpd_base,
-        mpd_base_url,
-        period_base_url,
-        adaptation.and_then(|a| a.base_url.as_deref()),
-        rep_base_url,
-    )?;
-
     if !segment_list_urls.is_empty() {
-        if let Some((init_u, init_r)) = segment_list_init {
-            rep.init_url = Some(init_u.clone());
-            rep.init_byte_range = *init_r;
+        if let Some((init_u, init_r)) = segment_list_init.take() {
+            rep.init_url = Some(init_u);
+            rep.init_byte_range = init_r;
         }
-        rep.segments = segment_list_urls.to_vec();
+        rep.segments = std::mem::take(segment_list_urls);
         return Ok(());
     }
 
+    let base_prefix = url_dir_prefix(effective);
+
     if let Some(tmpl) = template {
+        let mut rendered = String::with_capacity(64);
         if let Some(init_pattern) = &tmpl.initialization {
-            let replaced =
-                expand_template(init_pattern, &rep.id, tmpl.start_number, 0, rep.bandwidth);
-            let url = effective
-                .join(&replaced)
-                .map(String::from)
-                .map_err(|e| CoreError::ManifestParse(e.to_string()))?;
+            let tokens = parse_dash_template(init_pattern);
+            render_dash_template(
+                &tokens,
+                &rep.id,
+                tmpl.start_number,
+                0,
+                rep.bandwidth,
+                &mut rendered,
+            );
+            let url = resolve_dash_url(effective, base_prefix, &rendered)?;
             rep.init_url = Some(url);
         }
 
         if let Some(media_pattern) = &tmpl.media {
+            let tokens = parse_dash_template(media_pattern);
             if !tmpl.timeline.is_empty() {
+                let total_segs: usize = tmpl
+                    .timeline
+                    .iter()
+                    .map(|e| {
+                        if e.r >= 0 {
+                            (e.r as usize).saturating_add(1)
+                        } else {
+                            1
+                        }
+                    })
+                    .fold(0_usize, usize::saturating_add);
+                rep.segments.reserve(total_segs.min(100_000));
                 let mut current_time = tmpl.timeline[0].t.unwrap_or(0);
                 let mut seg_num = tmpl.start_number;
                 for entry in &tmpl.timeline {
@@ -429,17 +542,15 @@ fn finalize_representation(
                         1
                     };
                     for _ in 0..repeat_count {
-                        let replaced = expand_template(
-                            media_pattern,
+                        render_dash_template(
+                            &tokens,
                             &rep.id,
                             seg_num,
                             current_time,
                             rep.bandwidth,
+                            &mut rendered,
                         );
-                        let url = effective
-                            .join(&replaced)
-                            .map(String::from)
-                            .map_err(|e| CoreError::ManifestParse(e.to_string()))?;
+                        let url = resolve_dash_url(effective, base_prefix, &rendered)?;
                         rep.segments.push(DashSegment {
                             url,
                             byte_range: None,
@@ -454,21 +565,20 @@ fn finalize_representation(
                 let timescale = tmpl.timescale.max(1) as f64;
                 let seg_secs = seg_dur as f64 / timescale;
                 if seg_secs > 0.0 {
-                    let count = (total_dur / seg_secs).ceil() as u64;
-                    for idx in 0..count.min(100_000) {
+                    let count = ((total_dur / seg_secs).ceil() as u64).min(100_000);
+                    rep.segments.reserve(count as usize);
+                    for idx in 0..count {
                         let seg_num = tmpl.start_number + idx;
                         let seg_time = idx * seg_dur;
-                        let replaced = expand_template(
-                            media_pattern,
+                        render_dash_template(
+                            &tokens,
                             &rep.id,
                             seg_num,
                             seg_time,
                             rep.bandwidth,
+                            &mut rendered,
                         );
-                        let url = effective
-                            .join(&replaced)
-                            .map(String::from)
-                            .map_err(|e| CoreError::ManifestParse(e.to_string()))?;
+                        let url = resolve_dash_url(effective, base_prefix, &rendered)?;
                         rep.segments.push(DashSegment {
                             url,
                             byte_range: None,
@@ -481,9 +591,7 @@ fn finalize_representation(
     }
 
     // Fallback: single BaseURL representation
-    if rep.segments.is_empty()
-        && (rep_base_url.is_some() || adaptation.and_then(|a| a.base_url.as_ref()).is_some())
-    {
+    if rep.segments.is_empty() && has_explicit_base {
         rep.segments.push(DashSegment {
             url: effective.to_string(),
             byte_range: None,
@@ -493,136 +601,230 @@ fn finalize_representation(
     Ok(())
 }
 
-fn effective_base(
-    mpd_base: &Url,
-    mpd_base_url: Option<&str>,
-    period_base_url: Option<&str>,
-    adaptation_base_url: Option<&str>,
-    rep_base_url: Option<&str>,
-) -> Result<Url, CoreError> {
-    let mut url = mpd_base.clone();
-    for segment in [
-        mpd_base_url,
-        period_base_url,
-        adaptation_base_url,
-        rep_base_url,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        url = url.join(segment).map_err(|e| {
-            CoreError::ManifestParse(format!("invalid DASH BaseURL '{segment}': {e}"))
-        })?;
-    }
-    Ok(url)
+enum DashTemplateToken<'a> {
+    Literal(&'a str),
+    RepresentationId,
+    Number { zero_pad: usize },
+    Time { zero_pad: usize },
+    Bandwidth,
+    Dollar,
 }
 
-fn expand_template(
-    pattern: &str,
+fn parse_dash_template(pattern: &str) -> Vec<DashTemplateToken<'_>> {
+    let mut tokens = Vec::new();
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut lit_start = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && let Some(close_rel) = pattern[i + 1..].find('$')
+        {
+            let inner = &pattern[i + 1..i + 1 + close_rel];
+            let token = if inner.is_empty() {
+                Some(DashTemplateToken::Dollar)
+            } else if inner == "RepresentationID" {
+                Some(DashTemplateToken::RepresentationId)
+            } else if inner == "Number" {
+                Some(DashTemplateToken::Number { zero_pad: 0 })
+            } else if inner == "Time" {
+                Some(DashTemplateToken::Time { zero_pad: 0 })
+            } else if inner == "Bandwidth" {
+                Some(DashTemplateToken::Bandwidth)
+            } else if let Some(spec) = inner.strip_prefix("Number%") {
+                Some(DashTemplateToken::Number {
+                    zero_pad: parse_zero_pad(spec),
+                })
+            } else {
+                inner
+                    .strip_prefix("Time%")
+                    .map(|spec| DashTemplateToken::Time {
+                        zero_pad: parse_zero_pad(spec),
+                    })
+            };
+
+            if let Some(tok) = token {
+                if i > lit_start {
+                    tokens.push(DashTemplateToken::Literal(&pattern[lit_start..i]));
+                }
+                tokens.push(tok);
+                i += close_rel + 2;
+                lit_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if lit_start < pattern.len() {
+        tokens.push(DashTemplateToken::Literal(&pattern[lit_start..]));
+    }
+    tokens
+}
+
+fn parse_zero_pad(spec: &str) -> usize {
+    if !spec.starts_with('0') {
+        return 0;
+    }
+    spec.trim_end_matches('d')
+        .trim_start_matches('0')
+        .parse()
+        .unwrap_or(0)
+}
+
+fn render_dash_template(
+    tokens: &[DashTemplateToken<'_>],
     rep_id: &str,
     number: u64,
     time: u64,
     bandwidth: Option<u64>,
-) -> String {
-    let mut out = pattern
-        .replace("$RepresentationID$", rep_id)
-        .replace("$Number$", &number.to_string())
-        .replace("$Time$", &time.to_string())
-        .replace("$Bandwidth$", &bandwidth.unwrap_or(0).to_string());
-
-    // Handle formatted placeholders like $Number%05d$ or $Time%06d$
-    out = replace_formatted_var(&out, "Number", number);
-    out = replace_formatted_var(&out, "Time", time);
-    out.replace("$$", "$")
-}
-
-fn replace_formatted_var(input: &str, var_name: &str, val: u64) -> String {
-    let prefix = format!("${var_name}%");
-    let mut current = input.to_owned();
-    while let Some(start) = current.find(&prefix) {
-        let after_prefix = &current[start + prefix.len()..];
-        let Some(end_rel) = after_prefix.find('$') else {
-            break;
-        };
-        let spec = &after_prefix[..end_rel];
-        let width: usize = spec
-            .trim_end_matches('d')
-            .trim_start_matches('0')
-            .parse()
-            .unwrap_or(0);
-        let formatted = if spec.starts_with('0') && width > 0 {
-            format!("{val:0>width$}")
-        } else {
-            val.to_string()
-        };
-        let end = start + prefix.len() + end_rel + 1;
-        current.replace_range(start..end, &formatted);
+    buf: &mut String,
+) {
+    buf.clear();
+    for tok in tokens {
+        match *tok {
+            DashTemplateToken::Literal(s) => buf.push_str(s),
+            DashTemplateToken::RepresentationId => buf.push_str(rep_id),
+            DashTemplateToken::Number { zero_pad } => {
+                if zero_pad > 0 {
+                    let _ = write!(buf, "{number:0>zero_pad$}");
+                } else {
+                    let _ = write!(buf, "{number}");
+                }
+            }
+            DashTemplateToken::Time { zero_pad } => {
+                if zero_pad > 0 {
+                    let _ = write!(buf, "{time:0>zero_pad$}");
+                } else {
+                    let _ = write!(buf, "{time}");
+                }
+            }
+            DashTemplateToken::Bandwidth => {
+                let _ = write!(buf, "{}", bandwidth.unwrap_or(0));
+            }
+            DashTemplateToken::Dollar => buf.push('$'),
+        }
     }
-    current
 }
 
 fn parse_mpd_attrs(e: &BytesStart<'_>, manifest: &mut DashManifest) {
-    if let Some(t) = attr_str(e, b"type") {
-        manifest.is_live = t.eq_ignore_ascii_case("dynamic");
-    }
-    if let Some(dur) = attr_str(e, b"mediaPresentationDuration") {
-        manifest.duration_seconds = parse_iso8601_duration(&dur);
+    for attr in e.attributes().flatten() {
+        let Ok(v) = std::str::from_utf8(attr.value.as_ref()) else {
+            continue;
+        };
+        match attr.key.as_ref() {
+            b"type" => manifest.is_live = v.eq_ignore_ascii_case("dynamic"),
+            b"mediaPresentationDuration" => {
+                manifest.duration_seconds = parse_iso8601_duration(v);
+            }
+            _ => {}
+        }
     }
 }
 
 fn parse_adaptation_attrs(e: &BytesStart<'_>) -> AdaptationContext {
-    AdaptationContext {
-        mime_type: attr_str(e, b"mimeType"),
-        codecs: attr_str(e, b"codecs"),
-        language: attr_str(e, b"lang"),
-        base_url: None,
-        segment_template: None,
+    let mut ctx = AdaptationContext::default();
+    for attr in e.attributes().flatten() {
+        let Ok(v) = std::str::from_utf8(attr.value.as_ref()) else {
+            continue;
+        };
+        match attr.key.as_ref() {
+            b"mimeType" => ctx.mime_type = Some(v.to_owned()),
+            b"codecs" => ctx.codecs = Some(v.to_owned()),
+            b"lang" => ctx.language = Some(v.to_owned()),
+            _ => {}
+        }
     }
+    ctx
 }
 
 fn parse_rep_attrs(
     e: &BytesStart<'_>,
     adaptation: Option<&AdaptationContext>,
 ) -> DashRepresentation {
-    DashRepresentation {
-        id: attr_str(e, b"id").unwrap_or_default(),
-        mime_type: attr_str(e, b"mimeType")
-            .or_else(|| adaptation.and_then(|a| a.mime_type.clone())),
-        codecs: attr_str(e, b"codecs").or_else(|| adaptation.and_then(|a| a.codecs.clone())),
-        bandwidth: attr_str(e, b"bandwidth").and_then(|v| v.parse().ok()),
-        width: attr_str(e, b"width").and_then(|v| v.parse().ok()),
-        height: attr_str(e, b"height").and_then(|v| v.parse().ok()),
-        fps: attr_str(e, b"frameRate").and_then(|v| parse_fps(&v)),
-        audio_sampling_rate: attr_str(e, b"audioSamplingRate").and_then(|v| v.parse().ok()),
+    let mut rep = DashRepresentation {
         language: adaptation.and_then(|a| a.language.clone()),
-        init_url: None,
-        init_byte_range: None,
-        segments: Vec::new(),
+        ..Default::default()
+    };
+    for attr in e.attributes().flatten() {
+        let Ok(v) = std::str::from_utf8(attr.value.as_ref()) else {
+            continue;
+        };
+        match attr.key.as_ref() {
+            b"id" => v.clone_into(&mut rep.id),
+            b"mimeType" => rep.mime_type = Some(v.to_owned()),
+            b"codecs" => rep.codecs = Some(v.to_owned()),
+            b"bandwidth" => rep.bandwidth = v.parse().ok(),
+            b"width" => rep.width = v.parse().ok(),
+            b"height" => rep.height = v.parse().ok(),
+            b"frameRate" => rep.fps = parse_fps(v),
+            b"audioSamplingRate" => rep.audio_sampling_rate = v.parse().ok(),
+            _ => {}
+        }
     }
+    if rep.mime_type.is_none() {
+        rep.mime_type = adaptation.and_then(|a| a.mime_type.clone());
+    }
+    if rep.codecs.is_none() {
+        rep.codecs = adaptation.and_then(|a| a.codecs.clone());
+    }
+    rep
 }
 
 fn parse_segment_template_attrs(e: &BytesStart<'_>) -> SegmentTemplate {
-    SegmentTemplate {
-        initialization: attr_str(e, b"initialization"),
-        media: attr_str(e, b"media"),
-        start_number: attr_str(e, b"startNumber")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1),
-        timescale: attr_str(e, b"timescale")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1),
-        duration: attr_str(e, b"duration").and_then(|v| v.parse().ok()),
-        timeline: Vec::new(),
+    let mut tmpl = SegmentTemplate {
+        start_number: 1,
+        timescale: 1,
+        ..Default::default()
+    };
+    for attr in e.attributes().flatten() {
+        let Ok(v) = std::str::from_utf8(attr.value.as_ref()) else {
+            continue;
+        };
+        match attr.key.as_ref() {
+            b"initialization" => tmpl.initialization = Some(v.to_owned()),
+            b"media" => tmpl.media = Some(v.to_owned()),
+            b"startNumber" => {
+                if let Ok(n) = v.parse() {
+                    tmpl.start_number = n;
+                }
+            }
+            b"timescale" => {
+                if let Ok(n) = v.parse() {
+                    tmpl.timescale = n;
+                }
+            }
+            b"duration" => tmpl.duration = v.parse().ok(),
+            _ => {}
+        }
     }
+    tmpl
 }
 
-fn parse_timeline_s(e: &BytesStart<'_>) -> Option<TimelineEntry> {
-    let d = attr_str(e, b"d")?.parse::<u64>().ok()?;
-    let t = attr_str(e, b"t").and_then(|v| v.parse::<u64>().ok());
-    let r = attr_str(e, b"r")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
-    Some(TimelineEntry { t, d, r })
+fn parse_timeline_s(elem: &BytesStart<'_>) -> Option<TimelineEntry> {
+    let mut duration: Option<u64> = None;
+    let mut start_time: Option<u64> = None;
+    let mut repeat: i64 = 0;
+    for attr in elem.attributes().flatten() {
+        let Ok(val) = std::str::from_utf8(attr.value.as_ref()) else {
+            continue;
+        };
+        match attr.key.as_ref() {
+            b"d" => duration = val.parse::<u64>().ok(),
+            b"t" => start_time = val.parse::<u64>().ok(),
+            b"r" => {
+                if let Ok(parsed) = val.parse::<i64>() {
+                    repeat = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(TimelineEntry {
+        t: start_time,
+        d: duration?,
+        r: repeat,
+    })
 }
 
 fn parse_fps(s: &str) -> Option<f64> {
@@ -669,18 +871,9 @@ pub fn parse_iso8601_duration(s: &str) -> Option<f64> {
     Some(total)
 }
 
-fn attr_str(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            return String::from_utf8(attr.value.to_vec()).ok();
-        }
-    }
-    None
-}
-
-fn local_name(bytes: &[u8]) -> String {
+fn local_name(bytes: &[u8]) -> &str {
     let s = std::str::from_utf8(bytes).unwrap_or("");
-    s.rsplit_once(':').map_or(s, |(_, local)| local).to_owned()
+    s.rsplit_once(':').map_or(s, |(_, local)| local)
 }
 
 #[cfg(test)]

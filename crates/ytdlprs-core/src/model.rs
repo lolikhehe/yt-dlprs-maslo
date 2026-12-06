@@ -29,12 +29,20 @@ impl Protocol {
 
     #[must_use]
     pub fn parse(s: &str) -> Self {
-        let lower = s.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "http" | "https" => Self::Http,
-            "hls" | "m3u8" | "m3u8_native" => Self::Hls,
-            "dash" | "http_dash_segments" => Self::Dash,
-            _ => Self::Unknown(lower),
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("http") || trimmed.eq_ignore_ascii_case("https") {
+            Self::Http
+        } else if trimmed.eq_ignore_ascii_case("hls")
+            || trimmed.eq_ignore_ascii_case("m3u8")
+            || trimmed.eq_ignore_ascii_case("m3u8_native")
+        {
+            Self::Hls
+        } else if trimmed.eq_ignore_ascii_case("dash")
+            || trimmed.eq_ignore_ascii_case("http_dash_segments")
+        {
+            Self::Dash
+        } else {
+            Self::Unknown(trimmed.to_ascii_lowercase())
         }
     }
 }
@@ -89,9 +97,9 @@ pub struct Format {
     #[serde(default)]
     pub needs_decipher: bool,
     #[serde(default)]
-    pub hls_variant: Option<HlsVariant>,
+    pub hls_variant: Option<Box<HlsVariant>>,
     #[serde(default)]
-    pub dash_representation: Option<DashRepresentation>,
+    pub dash_representation: Option<Box<DashRepresentation>>,
 }
 
 impl Format {

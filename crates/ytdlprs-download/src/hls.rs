@@ -1,25 +1,25 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::OpenOptions;
-use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use aes::Aes128;
 use bytes::Bytes;
 use cbc::Decryptor;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
-use tokio::sync::Mutex;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use ytdlprs_core::manifest::hls::{HlsKeyMethod, HlsPlaylist, HlsSegment, parse_hls_playlist};
-use ytdlprs_http::HttpClient;
+use ytdlprs_http::{HeaderMap, HttpClient};
 
 use crate::engine::DownloadConfig;
 use crate::error::DownloadError;
-use crate::http::finalize_part_file;
+use crate::http::finalize_part_file_async;
 use crate::progress::{ProgressCallback, ProgressState};
 use crate::segment_pipeline::{SegmentFetchFuture, run_ordered_segment_pipeline};
 
 type Aes128CbcDec = Decryptor<Aes128>;
+type AesKeyCache = Arc<StdMutex<HashMap<String, Arc<OnceCell<[u8; 16]>>>>>;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn download_hls(
@@ -56,12 +56,14 @@ pub async fn download_hls(
     ));
     progress.emit_started(progress_cb);
 
-    let file = OpenOptions::new()
+    let compiled_headers = Arc::new(HttpClient::compile_headers(headers)?);
+
+    let mut async_file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(part_path)?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        .open(part_path)
+        .await?;
     let mut total_written = 0_u64;
 
     // Fetch EXT-X-MAP init segment if present on the first segment
@@ -69,33 +71,35 @@ pub async fn download_hls(
         && let Some(map_uri) = &first.map_uri
     {
         let init_bytes = if let Some(br) = &first.map_byte_range {
-            http.get_range_bytes(
+            http.get_range_bytes_with_headers(
                 map_uri,
                 br.offset,
                 br.offset + br.length - 1,
-                headers,
+                &compiled_headers,
                 cancel,
             )
             .await?
         } else {
-            http.get_bytes(map_uri, headers, cancel).await?
+            http.get_bytes_with_headers(map_uri, &compiled_headers, cancel)
+                .await?
         };
         if let Some(limit) = config.max_filesize
             && init_bytes.len() as u64 > limit
         {
-            drop(writer);
-            let _ = std::fs::remove_file(part_path);
+            drop(async_file);
+            let _ = tokio::fs::remove_file(part_path).await;
             return Err(DownloadError::FileTooLarge {
                 limit,
                 actual: init_bytes.len() as u64,
             });
         }
-        writer.write_all(&init_bytes)?;
+        async_file.write_all(&init_bytes).await?;
         total_written += init_bytes.len() as u64;
         progress.add_bytes(init_bytes.len() as u64, progress_cb);
     }
 
-    let key_cache: Arc<Mutex<HashMap<String, [u8; 16]>>> = Arc::new(Mutex::new(HashMap::new()));
+    let std_file = async_file.into_std().await;
+    let key_cache: AesKeyCache = Arc::new(StdMutex::new(HashMap::new()));
     let segments = Arc::new(media_playlist.segments);
     let frag_retries = config.fragment_retries;
 
@@ -104,21 +108,21 @@ pub async fn download_hls(
         config.concurrent_fragments,
         total_written,
         config.max_filesize,
-        &mut writer,
+        std_file,
         &progress,
         progress_cb,
         cancel,
         |idx| -> SegmentFetchFuture {
-            let seg = segments[idx].clone();
+            let segments = Arc::clone(&segments);
             let http = http.clone();
-            let headers = headers.clone();
+            let compiled_headers = Arc::clone(&compiled_headers);
             let key_cache = Arc::clone(&key_cache);
             let cancel = cancel.clone();
             Box::pin(async move {
                 fetch_and_decrypt_hls_segment(
-                    &seg,
+                    &segments[idx],
                     &http,
-                    &headers,
+                    &compiled_headers,
                     &key_cache,
                     frag_retries,
                     &cancel,
@@ -131,18 +135,16 @@ pub async fn download_hls(
     {
         Ok(n) => n,
         Err(e) => {
-            drop(writer);
             if matches!(e, DownloadError::FileTooLarge { .. }) {
-                let _ = std::fs::remove_file(part_path);
+                let _ = tokio::fs::remove_file(part_path).await;
             }
             return Err(e);
         }
     };
 
     total_written += written_segments;
-    drop(writer);
 
-    finalize_part_file(part_path, dest_path, config.overwrite)?;
+    finalize_part_file_async(part_path, dest_path, config.overwrite).await?;
     progress.emit_finished(progress_cb);
     Ok(total_written)
 }
@@ -177,8 +179,8 @@ async fn resolve_media_playlist(
 async fn fetch_and_decrypt_hls_segment(
     seg: &HlsSegment,
     http: &HttpClient,
-    headers: &BTreeMap<String, String>,
-    key_cache: &Arc<Mutex<HashMap<String, [u8; 16]>>>,
+    headers: &HeaderMap,
+    key_cache: &AesKeyCache,
     max_retries: u32,
     cancel: &CancellationToken,
 ) -> Result<Bytes, DownloadError> {
@@ -197,7 +199,17 @@ async fn fetch_and_decrypt_hls_segment(
                 let iv = key
                     .iv
                     .unwrap_or_else(|| u128::from(seg.sequence).to_be_bytes());
-                decrypt_aes128_cbc(&raw, &key_bytes, &iv)
+                if raw.len() >= 65_536 {
+                    tokio::task::spawn_blocking(move || {
+                        decrypt_aes128_cbc_owned(raw, &key_bytes, &iv)
+                    })
+                    .await
+                    .map_err(|e| {
+                        DownloadError::Crypto(format!("AES-128 decrypt task failed: {e}"))
+                    })?
+                } else {
+                    decrypt_aes128_cbc_owned(raw, &key_bytes, &iv)
+                }
             }
             HlsKeyMethod::SampleAes | HlsKeyMethod::Other(_) => Err(DownloadError::Unsupported(
                 format!("unsupported HLS encryption method: {:?}", key.method),
@@ -211,14 +223,14 @@ async fn fetch_and_decrypt_hls_segment(
 async fn fetch_segment_bytes_with_retries(
     seg: &HlsSegment,
     http: &HttpClient,
-    headers: &BTreeMap<String, String>,
+    headers: &HeaderMap,
     max_retries: u32,
     cancel: &CancellationToken,
 ) -> Result<Bytes, DownloadError> {
     let mut attempts = 0_u32;
     loop {
         let res = if let Some(br) = &seg.byte_range {
-            http.get_range_bytes(
+            http.get_range_bytes_with_headers(
                 &seg.uri,
                 br.offset,
                 br.offset + br.length - 1,
@@ -227,7 +239,7 @@ async fn fetch_segment_bytes_with_retries(
             )
             .await
         } else {
-            http.get_bytes(&seg.uri, headers, cancel).await
+            http.get_bytes_with_headers(&seg.uri, headers, cancel).await
         };
 
         match res {
@@ -243,29 +255,53 @@ async fn fetch_segment_bytes_with_retries(
 
 async fn get_or_fetch_aes_key(
     key_uri: &str,
-    headers: &BTreeMap<String, String>,
+    headers: &HeaderMap,
     http: &HttpClient,
-    cache: &Arc<Mutex<HashMap<String, [u8; 16]>>>,
+    cache: &AesKeyCache,
     cancel: &CancellationToken,
 ) -> Result<[u8; 16], DownloadError> {
-    {
-        let guard = cache.lock().await;
-        if let Some(k) = guard.get(key_uri) {
-            return Ok(*k);
-        }
-    }
+    let cell = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            guard
+                .entry(key_uri.to_owned())
+                .or_insert_with(|| Arc::new(OnceCell::new())),
+        )
+    };
 
-    let data = http.get_bytes(key_uri, headers, cancel).await?;
-    let key: [u8; 16] = data.as_ref().try_into().map_err(|_| {
-        DownloadError::Crypto(format!(
-            "AES-128 key from '{key_uri}' has invalid length {}",
-            data.len()
-        ))
-    })?;
+    let key = cell
+        .get_or_try_init(|| async {
+            let data = http
+                .get_bytes_with_headers(key_uri, headers, cancel)
+                .await?;
+            let key: [u8; 16] = data.as_ref().try_into().map_err(|_| {
+                DownloadError::Crypto(format!(
+                    "AES-128 key from '{key_uri}' has invalid length {}",
+                    data.len()
+                ))
+            })?;
+            Ok::<[u8; 16], DownloadError>(key)
+        })
+        .await?;
 
-    let mut guard = cache.lock().await;
-    guard.insert(key_uri.to_owned(), key);
-    Ok(key)
+    Ok(*key)
+}
+
+fn decrypt_aes128_cbc_owned(
+    raw: Bytes,
+    key: &[u8; 16],
+    iv: &[u8; 16],
+) -> Result<Bytes, DownloadError> {
+    let mut buf = Vec::from(raw);
+    let decryptor = Aes128CbcDec::new(key.into(), iv.into());
+    let plain_len = decryptor
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|e| DownloadError::Crypto(format!("AES-128 CBC PKCS7 decrypt failed: {e}")))?
+        .len();
+    buf.truncate(plain_len);
+    Ok(Bytes::from(buf))
 }
 
 pub fn decrypt_aes128_cbc(
@@ -273,10 +309,5 @@ pub fn decrypt_aes128_cbc(
     key: &[u8; 16],
     iv: &[u8; 16],
 ) -> Result<Bytes, DownloadError> {
-    let mut buf = ciphertext.to_vec();
-    let decryptor = Aes128CbcDec::new(key.into(), iv.into());
-    let decrypted = decryptor
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|e| DownloadError::Crypto(format!("AES-128 CBC PKCS7 decrypt failed: {e}")))?;
-    Ok(Bytes::copy_from_slice(decrypted))
+    decrypt_aes128_cbc_owned(Bytes::copy_from_slice(ciphertext), key, iv)
 }

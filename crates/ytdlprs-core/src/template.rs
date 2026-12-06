@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use crate::error::CoreError;
@@ -119,7 +120,7 @@ impl OutputTemplate {
                     spec,
                 } => {
                     let value = resolve_alternatives(info, ext_override, alternatives)
-                        .unwrap_or_else(|| default.clone().unwrap_or_else(|| "NA".to_owned()));
+                        .unwrap_or_else(|| Cow::Borrowed(default.as_deref().unwrap_or("NA")));
                     let formatted = apply_spec(&value, spec);
                     let sanitized = sanitize_component(&formatted, restrict_ascii, windows_safe);
                     raw_out.push_str(&sanitized);
@@ -146,22 +147,25 @@ impl OutputTemplate {
             raw_out.as_str()
         };
 
-        let parts: Vec<&str> = rest.split(['/', '\\']).collect();
-        let last_idx = parts.len().saturating_sub(1);
+        let mut parts = rest.split(['/', '\\']).peekable();
+        let mut idx = 0_usize;
 
-        for (idx, part) in parts.iter().enumerate() {
+        while let Some(part) = parts.next() {
+            let is_last = parts.peek().is_none();
+            let cur_idx = idx;
+            idx += 1;
             if part.is_empty() {
                 continue;
             }
-            if idx == 0 && (*part == "." || (part.len() == 2 && part.as_bytes()[1] == b':')) {
+            if cur_idx == 0 && (part == "." || (part.len() == 2 && part.as_bytes()[1] == b':')) {
                 path.push(part);
                 continue;
             }
-            if *part == ".." {
+            if part == ".." {
                 path.push("__");
                 continue;
             }
-            let clean = if idx == last_idx {
+            let clean = if is_last {
                 sanitize_filename(part, restrict_ascii, windows_safe)
             } else {
                 sanitize_component(part, restrict_ascii, windows_safe)
@@ -210,11 +214,11 @@ fn parse_format_spec(rest: &str) -> Result<(FormatSpec, usize), CoreError> {
     ))
 }
 
-fn resolve_alternatives(
-    info: &MediaInfo,
-    ext_override: Option<&str>,
+fn resolve_alternatives<'a>(
+    info: &'a MediaInfo,
+    ext_override: Option<&'a str>,
     alts: &[String],
-) -> Option<String> {
+) -> Option<Cow<'a, str>> {
     for key in alts {
         if let Some(val) = lookup_field(info, ext_override, key)
             && !val.is_empty()
@@ -225,38 +229,42 @@ fn resolve_alternatives(
     None
 }
 
-fn lookup_field(info: &MediaInfo, ext_override: Option<&str>, key: &str) -> Option<String> {
+fn lookup_field<'a>(
+    info: &'a MediaInfo,
+    ext_override: Option<&'a str>,
+    key: &str,
+) -> Option<Cow<'a, str>> {
     match key {
-        "id" => Some(info.id.clone()),
-        "title" | "fulltitle" => Some(info.title.clone()),
-        "track" => info.track.clone(),
-        "artist" => info.artist.clone(),
-        "creator" => info.creator.clone(),
-        "album" => info.album.clone(),
-        "ext" => Some(ext_override.unwrap_or(&info.ext).to_owned()),
-        "extractor" => Some(info.extractor.clone()),
-        "extractor_key" => Some(info.extractor_key.clone()),
-        "uploader" => info.uploader.clone(),
-        "uploader_id" => info.uploader_id.clone(),
-        "channel" => info.channel.clone(),
-        "channel_id" => info.channel_id.clone(),
-        "upload_date" => info.upload_date.clone(),
-        "duration" => info.duration.map(|d| format!("{d:.0}")),
-        "view_count" => info.view_count.map(|v| v.to_string()),
-        "like_count" => info.like_count.map(|v| v.to_string()),
-        "webpage_url" => Some(info.webpage_url.clone()),
+        "id" => Some(Cow::Borrowed(info.id.as_str())),
+        "title" | "fulltitle" => Some(Cow::Borrowed(info.title.as_str())),
+        "track" => info.track.as_deref().map(Cow::Borrowed),
+        "artist" => info.artist.as_deref().map(Cow::Borrowed),
+        "creator" => info.creator.as_deref().map(Cow::Borrowed),
+        "album" => info.album.as_deref().map(Cow::Borrowed),
+        "ext" => Some(Cow::Borrowed(ext_override.unwrap_or(info.ext.as_str()))),
+        "extractor" => Some(Cow::Borrowed(info.extractor.as_str())),
+        "extractor_key" => Some(Cow::Borrowed(info.extractor_key.as_str())),
+        "uploader" => info.uploader.as_deref().map(Cow::Borrowed),
+        "uploader_id" => info.uploader_id.as_deref().map(Cow::Borrowed),
+        "channel" => info.channel.as_deref().map(Cow::Borrowed),
+        "channel_id" => info.channel_id.as_deref().map(Cow::Borrowed),
+        "upload_date" => info.upload_date.as_deref().map(Cow::Borrowed),
+        "duration" => info.duration.map(|d| Cow::Owned(format!("{d:.0}"))),
+        "view_count" => info.view_count.map(|v| Cow::Owned(v.to_string())),
+        "like_count" => info.like_count.map(|v| Cow::Owned(v.to_string())),
+        "webpage_url" => Some(Cow::Borrowed(info.webpage_url.as_str())),
         _ => None,
     }
 }
 
-fn apply_spec(val: &str, spec: &FormatSpec) -> String {
+fn apply_spec<'a>(val: &'a str, spec: &FormatSpec) -> Cow<'a, str> {
     if spec.kind == 'd'
         && spec.zero_pad > 0
         && let Ok(n) = val.trim().parse::<i64>()
     {
-        return format!("{n:0>width$}", width = spec.zero_pad);
+        return Cow::Owned(format!("{n:0>width$}", width = spec.zero_pad));
     }
-    val.to_owned()
+    Cow::Borrowed(val)
 }
 
 #[must_use]
@@ -313,46 +321,42 @@ fn sanitize_component(input: &str, restrict_ascii: bool, windows_safe: bool) -> 
         }
     }
 
-    let trimmed = out.trim();
-    if trimmed == "." || trimmed == ".." {
-        return "_".to_owned();
+    let trimmed_end_len = out.trim_end().len();
+    out.truncate(trimmed_end_len);
+    let leading_ws = out.len() - out.trim_start().len();
+    if leading_ws > 0 {
+        out.drain(..leading_ws);
     }
 
-    let mut result = trimmed.to_owned();
-    if force_win && is_windows_reserved(&result) {
-        result = format!("_{result}");
+    if out == "." || out == ".." {
+        out.clear();
+        out.push('_');
+        return out;
     }
-    result
+
+    if force_win && is_windows_reserved(&out) {
+        out.insert(0, '_');
+    }
+    out
 }
 
 fn is_windows_reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    match stem.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            let bytes = stem.as_bytes();
+            (b'1'..=b'9').contains(&bytes[3])
+                && (bytes[..3].eq_ignore_ascii_case(b"COM")
+                    || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

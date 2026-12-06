@@ -1,17 +1,16 @@
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use ytdlprs_core::manifest::dash::{DashRepresentation, DashSegment, parse_dash_mpd};
-use ytdlprs_http::HttpClient;
+use ytdlprs_http::{HeaderMap, HttpClient};
 
 use crate::engine::DownloadConfig;
 use crate::error::DownloadError;
-use crate::http::finalize_part_file;
+use crate::http::finalize_part_file_async;
 use crate::progress::{ProgressCallback, ProgressState};
 use crate::segment_pipeline::{SegmentFetchFuture, run_ordered_segment_pipeline};
 
@@ -64,36 +63,40 @@ pub async fn download_dash(
     ));
     progress.emit_started(progress_cb);
 
-    let file = OpenOptions::new()
+    let compiled_headers = Arc::new(HttpClient::compile_headers(headers)?);
+
+    let mut async_file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(part_path)?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        .open(part_path)
+        .await?;
     let mut total_written = 0_u64;
 
     if let Some(init_url) = &rep.init_url {
         let init_bytes = if let Some((start, end)) = rep.init_byte_range {
-            http.get_range_bytes(init_url, start, end, headers, cancel)
+            http.get_range_bytes_with_headers(init_url, start, end, &compiled_headers, cancel)
                 .await?
         } else {
-            http.get_bytes(init_url, headers, cancel).await?
+            http.get_bytes_with_headers(init_url, &compiled_headers, cancel)
+                .await?
         };
         if let Some(limit) = config.max_filesize
             && init_bytes.len() as u64 > limit
         {
-            drop(writer);
-            let _ = std::fs::remove_file(part_path);
+            drop(async_file);
+            let _ = tokio::fs::remove_file(part_path).await;
             return Err(DownloadError::FileTooLarge {
                 limit,
                 actual: init_bytes.len() as u64,
             });
         }
-        writer.write_all(&init_bytes)?;
+        async_file.write_all(&init_bytes).await?;
         total_written += init_bytes.len() as u64;
         progress.add_bytes(init_bytes.len() as u64, progress_cb);
     }
 
+    let std_file = async_file.into_std().await;
     let segments = Arc::new(rep.segments);
     let frag_retries = config.fragment_retries;
 
@@ -102,17 +105,24 @@ pub async fn download_dash(
         config.concurrent_fragments,
         total_written,
         config.max_filesize,
-        &mut writer,
+        std_file,
         &progress,
         progress_cb,
         cancel,
         |idx| -> SegmentFetchFuture {
-            let seg = segments[idx].clone();
+            let segments = Arc::clone(&segments);
             let http = http.clone();
-            let headers = headers.clone();
+            let compiled_headers = Arc::clone(&compiled_headers);
             let cancel = cancel.clone();
             Box::pin(async move {
-                fetch_dash_segment_with_retries(&seg, &http, &headers, frag_retries, &cancel).await
+                fetch_dash_segment_with_retries(
+                    &segments[idx],
+                    &http,
+                    &compiled_headers,
+                    frag_retries,
+                    &cancel,
+                )
+                .await
             })
         },
     )
@@ -120,18 +130,16 @@ pub async fn download_dash(
     {
         Ok(n) => n,
         Err(e) => {
-            drop(writer);
             if matches!(e, DownloadError::FileTooLarge { .. }) {
-                let _ = std::fs::remove_file(part_path);
+                let _ = tokio::fs::remove_file(part_path).await;
             }
             return Err(e);
         }
     };
 
     total_written += written_segments;
-    drop(writer);
 
-    finalize_part_file(part_path, dest_path, config.overwrite)?;
+    finalize_part_file_async(part_path, dest_path, config.overwrite).await?;
     progress.emit_finished(progress_cb);
     Ok(total_written)
 }
@@ -139,17 +147,17 @@ pub async fn download_dash(
 async fn fetch_dash_segment_with_retries(
     seg: &DashSegment,
     http: &HttpClient,
-    headers: &BTreeMap<String, String>,
+    headers: &HeaderMap,
     max_retries: u32,
     cancel: &CancellationToken,
 ) -> Result<Bytes, DownloadError> {
     let mut attempts = 0_u32;
     loop {
         let res = if let Some((start, end)) = seg.byte_range {
-            http.get_range_bytes(&seg.url, start, end, headers, cancel)
+            http.get_range_bytes_with_headers(&seg.url, start, end, headers, cancel)
                 .await
         } else {
-            http.get_bytes(&seg.url, headers, cancel).await
+            http.get_bytes_with_headers(&seg.url, headers, cancel).await
         };
 
         match res {

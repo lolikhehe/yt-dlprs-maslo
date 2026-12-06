@@ -1,3 +1,6 @@
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -8,7 +11,7 @@ use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use reqwest::cookie::Jar;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::pbkdf2;
-use serde_json::Value;
+use serde::Deserialize;
 use tempfile::TempDir;
 use url::Url;
 
@@ -123,43 +126,83 @@ pub fn load_browser_cookies_into_jar(spec_str: &str, jar: &Arc<Jar>) -> Result<u
     }
 }
 
+struct FirefoxCols {
+    host: usize,
+    path: usize,
+    name: usize,
+    val: usize,
+    sec: Option<usize>,
+    http: Option<usize>,
+}
+
+struct ChromiumCols {
+    host: usize,
+    name: usize,
+    val: Option<usize>,
+    enc: Option<usize>,
+    path: Option<usize>,
+    sec: Option<usize>,
+    http: Option<usize>,
+}
+
+fn col_index(cols: &[String], name: &str) -> Option<usize> {
+    cols.iter().position(|c| c.eq_ignore_ascii_case(name))
+}
+
 fn load_firefox_cookies(spec: &BrowserSpec, jar: &Arc<Jar>) -> Result<usize, HttpError> {
     let db_path = locate_firefox_cookies_db(spec)?;
     let tmp = TempDir::new()?;
     let copied = copy_sqlite_with_wal(&db_path, tmp.path())?;
     let mut db = SqliteDb::open(&copied)?;
-    let table = db.read_table("moz_cookies")?;
 
-    let idx_host = table.column_index("host").unwrap_or(4);
-    let idx_path = table.column_index("path").unwrap_or(5);
-    let idx_name = table.column_index("name").unwrap_or(2);
-    let idx_val = table.column_index("value").unwrap_or(3);
-    let idx_sec = table.column_index("isSecure");
-    let idx_http = table.column_index("isHttpOnly");
-
+    let mut indices: Option<FirefoxCols> = None;
     let mut count = 0_usize;
-    for row in &table.rows {
-        let Some(host) = row.get(idx_host).and_then(SqlValue::as_str) else {
-            continue;
+    let mut url_buf = String::with_capacity(128);
+    let mut hdr_buf = String::with_capacity(256);
+
+    let wanted = ["host", "path", "name", "value", "isSecure", "isHttpOnly"];
+    db.scan_table_projected_with_schema("moz_cookies", &wanted, |cols, row| {
+        let idx = indices.get_or_insert_with(|| FirefoxCols {
+            host: col_index(cols, "host").unwrap_or(4),
+            path: col_index(cols, "path").unwrap_or(5),
+            name: col_index(cols, "name").unwrap_or(2),
+            val: col_index(cols, "value").unwrap_or(3),
+            sec: col_index(cols, "isSecure"),
+            http: col_index(cols, "isHttpOnly"),
+        });
+        let Some(host) = row.get(idx.host).and_then(SqlValue::as_str) else {
+            return;
         };
-        let Some(name) = row.get(idx_name).and_then(SqlValue::as_str) else {
-            continue;
+        let Some(name) = row.get(idx.name).and_then(SqlValue::as_str) else {
+            return;
         };
-        let value = row.get(idx_val).and_then(SqlValue::as_str).unwrap_or("");
-        let path = row.get(idx_path).and_then(SqlValue::as_str).unwrap_or("/");
-        let secure = idx_sec
+        let value = row.get(idx.val).and_then(SqlValue::as_str).unwrap_or("");
+        let path = row.get(idx.path).and_then(SqlValue::as_str).unwrap_or("/");
+        let secure = idx
+            .sec
             .and_then(|i| row.get(i))
             .and_then(SqlValue::as_i64)
             .is_some_and(|v| v != 0);
-        let http_only = idx_http
+        let http_only = idx
+            .http
             .and_then(|i| row.get(i))
             .and_then(SqlValue::as_i64)
             .is_some_and(|v| v != 0);
 
-        if add_cookie_to_jar(jar, host, path, name, value, secure, http_only) {
+        if add_cookie_to_jar_with_bufs(
+            jar,
+            host,
+            path,
+            name,
+            value,
+            secure,
+            http_only,
+            &mut url_buf,
+            &mut hdr_buf,
+        ) {
             count += 1;
         }
-    }
+    })?;
 
     tracing::debug!(browser = ?spec.browser, count, "loaded Firefox cookies");
     Ok(count)
@@ -175,78 +218,121 @@ fn load_chromium_cookies(spec: &BrowserSpec, jar: &Arc<Jar>) -> Result<usize, Ht
     let strip_host_hash = db_version >= 24;
 
     let master_key = load_chromium_master_key(spec.browser, &user_data_dir)?;
-    let table = db.read_table("cookies")?;
+    let gcm_key = match &master_key {
+        ChromiumMasterKey::Aes256Gcm(k) => {
+            UnboundKey::new(&AES_256_GCM, k).ok().map(LessSafeKey::new)
+        }
+        _ => None,
+    };
 
-    let idx_host = table.column_index("host_key").unwrap_or(1);
-    let idx_name = table.column_index("name").unwrap_or(3);
-    let idx_val = table.column_index("value");
-    let idx_enc = table.column_index("encrypted_value");
-    let idx_path = table.column_index("path");
-    let idx_sec = table.column_index("is_secure");
-    let idx_http = table.column_index("is_httponly");
-
+    let wanted = [
+        "host_key",
+        "name",
+        "value",
+        "encrypted_value",
+        "path",
+        "is_secure",
+        "is_httponly",
+    ];
+    let mut indices: Option<ChromiumCols> = None;
     let mut count = 0_usize;
-    for row in &table.rows {
-        let Some(host) = row.get(idx_host).and_then(SqlValue::as_str) else {
-            continue;
+    let mut scratch = Vec::with_capacity(256);
+    let mut url_buf = String::with_capacity(128);
+    let mut hdr_buf = String::with_capacity(256);
+
+    db.scan_table_projected_with_schema("cookies", &wanted, |cols, row| {
+        let idx = indices.get_or_insert_with(|| ChromiumCols {
+            host: col_index(cols, "host_key").unwrap_or(1),
+            name: col_index(cols, "name").unwrap_or(3),
+            val: col_index(cols, "value"),
+            enc: col_index(cols, "encrypted_value"),
+            path: col_index(cols, "path"),
+            sec: col_index(cols, "is_secure"),
+            http: col_index(cols, "is_httponly"),
+        });
+
+        let Some(host) = row.get(idx.host).and_then(SqlValue::as_str) else {
+            return;
         };
-        let Some(name) = row.get(idx_name).and_then(SqlValue::as_str) else {
-            continue;
+        let Some(name) = row.get(idx.name).and_then(SqlValue::as_str) else {
+            return;
         };
         if host.is_empty() || name.is_empty() {
-            continue;
+            return;
         }
 
-        let plain_fallback = idx_val
+        let plain_fallback = idx
+            .val
             .and_then(|i| row.get(i))
             .and_then(SqlValue::as_str)
             .unwrap_or("");
-        let enc_bytes = idx_enc
+        let enc_bytes = idx
+            .enc
             .and_then(|i| row.get(i))
             .and_then(SqlValue::as_bytes)
             .unwrap_or(&[]);
 
-        let value = if !plain_fallback.is_empty() {
-            plain_fallback.to_owned()
+        let value: &str = if !plain_fallback.is_empty() {
+            plain_fallback
         } else if !enc_bytes.is_empty() {
-            match decrypt_chromium_cookie_value(enc_bytes, &master_key, strip_host_hash) {
+            match decrypt_chromium_cookie_into(
+                enc_bytes,
+                &master_key,
+                gcm_key.as_ref(),
+                strip_host_hash,
+                &mut scratch,
+            ) {
                 Some(v) => v,
-                None => continue,
+                None => return,
             }
         } else {
-            String::new()
+            ""
         };
 
-        let path = idx_path
+        let path = idx
+            .path
             .and_then(|i| row.get(i))
             .and_then(SqlValue::as_str)
             .unwrap_or("/");
-        let secure = idx_sec
+        let secure = idx
+            .sec
             .and_then(|i| row.get(i))
             .and_then(SqlValue::as_i64)
             .is_some_and(|v| v != 0);
-        let http_only = idx_http
+        let http_only = idx
+            .http
             .and_then(|i| row.get(i))
             .and_then(SqlValue::as_i64)
             .is_some_and(|v| v != 0);
 
-        if add_cookie_to_jar(jar, host, path, name, &value, secure, http_only) {
+        if add_cookie_to_jar_with_bufs(
+            jar,
+            host,
+            path,
+            name,
+            value,
+            secure,
+            http_only,
+            &mut url_buf,
+            &mut hdr_buf,
+        ) {
             count += 1;
         }
-    }
+    })?;
 
     tracing::debug!(browser = ?spec.browser, count, db_version, "loaded Chromium cookies");
     Ok(count)
 }
 
 fn read_chromium_db_version(db: &mut SqliteDb) -> Option<i64> {
-    let meta = db.read_table("meta").ok()?;
-    for row in meta.rows {
-        if row.first().and_then(SqlValue::as_str) == Some("version") {
-            return row.get(1).and_then(SqlValue::as_i64);
+    let mut version = None;
+    db.scan_table_projected("meta", &["key", "value"], |row| {
+        if version.is_none() && row.first().and_then(SqlValue::as_str) == Some("version") {
+            version = row.get(1).and_then(SqlValue::as_i64);
         }
-    }
-    None
+    })
+    .ok()?;
+    version
 }
 
 #[derive(Debug, Clone)]
@@ -265,25 +351,73 @@ pub fn decrypt_chromium_cookie_value(
     key: &ChromiumMasterKey,
     strip_host_hash: bool,
 ) -> Option<String> {
-    let plain_bytes = if encrypted.starts_with(b"v10")
+    let gcm_key = match key {
+        ChromiumMasterKey::Aes256Gcm(k) => {
+            UnboundKey::new(&AES_256_GCM, k).ok().map(LessSafeKey::new)
+        }
+        _ => None,
+    };
+    let mut scratch = Vec::with_capacity(encrypted.len());
+    decrypt_chromium_cookie_into(
+        encrypted,
+        key,
+        gcm_key.as_ref(),
+        strip_host_hash,
+        &mut scratch,
+    )
+    .map(str::to_owned)
+}
+
+fn decrypt_chromium_cookie_into<'a>(
+    encrypted: &[u8],
+    key: &ChromiumMasterKey,
+    gcm_key: Option<&LessSafeKey>,
+    strip_host_hash: bool,
+    scratch: &'a mut Vec<u8>,
+) -> Option<&'a str> {
+    let plain: &[u8] = if encrypted.starts_with(b"v10")
         || encrypted.starts_with(b"v11")
         || encrypted.starts_with(b"v20")
     {
         match key {
-            ChromiumMasterKey::Aes256Gcm(k) => decrypt_chromium_v10_aes_gcm(encrypted, k)?,
-            ChromiumMasterKey::Aes128Cbc(k) => decrypt_chromium_aes_cbc(&encrypted[3..], k)?,
+            ChromiumMasterKey::Aes256Gcm(_) => {
+                if encrypted.len() < 3 + 12 + 16 {
+                    return None;
+                }
+                let less_safe = gcm_key?;
+                let nonce = Nonce::try_assume_unique_for_key(&encrypted[3..15]).ok()?;
+                scratch.clear();
+                scratch.extend_from_slice(&encrypted[15..]);
+                less_safe
+                    .open_in_place(nonce, Aad::empty(), scratch.as_mut_slice())
+                    .ok()?
+            }
+            ChromiumMasterKey::Aes128Cbc(k) => {
+                let ciphertext = &encrypted[3..];
+                if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+                    return None;
+                }
+                let iv = [b' '; 16];
+                scratch.clear();
+                scratch.extend_from_slice(ciphertext);
+                let dec = Aes128CbcDec::new_from_slices(k, &iv).ok()?;
+                dec.decrypt_padded_mut::<Pkcs7>(scratch.as_mut_slice())
+                    .ok()?
+            }
             ChromiumMasterKey::None => return None,
         }
     } else {
-        encrypted.to_vec()
+        scratch.clear();
+        scratch.extend_from_slice(encrypted);
+        scratch.as_slice()
     };
 
-    let final_slice = if strip_host_hash && plain_bytes.len() >= 32 {
-        &plain_bytes[32..]
+    let final_slice = if strip_host_hash && plain.len() >= 32 {
+        &plain[32..]
     } else {
-        &plain_bytes[..]
+        plain
     };
-    String::from_utf8(final_slice.to_vec()).ok()
+    std::str::from_utf8(final_slice).ok()
 }
 
 /// Decrypt Chromium `v10`/`v11`/`v20` AES-256-GCM payload (`[prefix(3)][nonce(12)][ciphertext+tag]`).
@@ -330,6 +464,16 @@ pub fn decrypt_chromium_aes_cbc(ciphertext: &[u8], key: &[u8; 16]) -> Option<Vec
     Some(plain.to_vec())
 }
 
+#[derive(Deserialize)]
+struct LocalState {
+    os_crypt: Option<OsCrypt>,
+}
+
+#[derive(Deserialize)]
+struct OsCrypt {
+    encrypted_key: Option<String>,
+}
+
 fn load_chromium_master_key(
     browser: BrowserKind,
     user_data_dir: &Path,
@@ -339,14 +483,11 @@ fn load_chromium_master_key(
         if !local_state_path.is_file() {
             return Ok(ChromiumMasterKey::None);
         }
-        let raw = std::fs::read_to_string(&local_state_path)?;
-        let json: Value = serde_json::from_str(&raw).map_err(|e| {
+        let file = File::open(&local_state_path)?;
+        let state: LocalState = serde_json::from_reader(BufReader::new(file)).map_err(|e| {
             HttpError::BrowserCookies(format!("invalid Chromium Local State JSON: {e}"))
         })?;
-        let Some(enc_b64) = json
-            .pointer("/os_crypt/encrypted_key")
-            .and_then(Value::as_str)
-        else {
+        let Some(enc_b64) = state.os_crypt.and_then(|o| o.encrypted_key) else {
             return Ok(ChromiumMasterKey::None);
         };
         let enc_raw = base64::engine::general_purpose::STANDARD
@@ -581,7 +722,8 @@ fn copy_sqlite_with_wal(src_db: &Path, dst_dir: &Path) -> Result<PathBuf, HttpEr
     Ok(dst_db)
 }
 
-fn add_cookie_to_jar(
+#[allow(clippy::too_many_arguments)]
+fn add_cookie_to_jar_with_bufs(
     jar: &Jar,
     domain: &str,
     path: &str,
@@ -589,6 +731,8 @@ fn add_cookie_to_jar(
     value: &str,
     secure: bool,
     http_only: bool,
+    url_buf: &mut String,
+    hdr_buf: &mut String,
 ) -> bool {
     let clean_domain = domain.trim().trim_start_matches('.');
     if clean_domain.is_empty() {
@@ -596,18 +740,24 @@ fn add_cookie_to_jar(
     }
     let scheme = if secure { "https" } else { "http" };
     let clean_path = if path.starts_with('/') { path } else { "/" };
-    let Ok(url) = Url::parse(&format!("{scheme}://{clean_domain}{clean_path}")) else {
+    url_buf.clear();
+    let _ = write!(url_buf, "{scheme}://{clean_domain}{clean_path}");
+    let Ok(url) = Url::parse(url_buf) else {
         return false;
     };
 
-    let mut header_val = format!("{name}={value}; Domain={domain}; Path={clean_path}");
+    hdr_buf.clear();
+    let _ = write!(
+        hdr_buf,
+        "{name}={value}; Domain={domain}; Path={clean_path}"
+    );
     if secure {
-        header_val.push_str("; Secure");
+        hdr_buf.push_str("; Secure");
     }
     if http_only {
-        header_val.push_str("; HttpOnly");
+        hdr_buf.push_str("; HttpOnly");
     }
-    jar.add_cookie_str(&header_val, &url);
+    jar.add_cookie_str(hdr_buf, &url);
     true
 }
 

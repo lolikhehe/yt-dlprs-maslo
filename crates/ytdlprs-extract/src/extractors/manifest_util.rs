@@ -48,7 +48,7 @@ pub async fn expand_hls_formats(
                     abr: if audio_only { tbr } else { None },
                     manifest_url: Some(manifest_url.to_owned()),
                     http_headers: headers.clone(),
-                    hls_variant: Some(v),
+                    hls_variant: Some(Box::new(v)),
                     ..Default::default()
                 });
             }
@@ -127,7 +127,7 @@ pub async fn expand_dash_formats(
             language: rep.language.clone(),
             manifest_url: Some(manifest_url.to_owned()),
             http_headers: headers.clone(),
-            dash_representation: Some(rep),
+            dash_representation: Some(Box::new(rep)),
             ..Default::default()
         });
     }
@@ -142,6 +142,34 @@ pub fn slice_balanced_json_value(s: &str, open: char, close: char) -> Option<&st
     let mut depth = 0_usize;
     let mut in_string = false;
     let mut escaped = false;
+
+    if open.is_ascii() && close.is_ascii() {
+        let open_b = open as u8;
+        let close_b = close as u8;
+        for (idx, &b) in sub.as_bytes().iter().enumerate() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+            } else if b == open_b {
+                depth += 1;
+            } else if b == close_b {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&sub[..=idx]);
+                }
+            }
+        }
+        return None;
+    }
 
     for (idx, ch) in sub.char_indices() {
         if in_string {

@@ -90,7 +90,7 @@ impl DownloadEngine {
             return Err(DownloadError::FileTooLarge { limit, actual });
         }
 
-        if dest_path.exists() && !self.config.overwrite {
+        if tokio::fs::try_exists(dest_path).await.unwrap_or(false) && !self.config.overwrite {
             return Err(DownloadError::AlreadyExists(
                 dest_path.display().to_string(),
             ));
@@ -134,7 +134,7 @@ impl DownloadEngine {
                 let manifest_url = format.manifest_url.as_deref().unwrap_or(&format.url);
                 download_dash(
                     manifest_url,
-                    format.dash_representation.as_ref(),
+                    format.dash_representation.as_deref(),
                     &format.http_headers,
                     dest_path,
                     &part_path,

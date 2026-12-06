@@ -65,21 +65,26 @@ impl Extractor for GenericExtractor {
             }
 
             // Probe HEAD to detect direct media streams without downloading the whole body
+            let mut effective_url: Option<String> = None;
             if let Ok(head) = http.head(url_str, &options.extra_headers, cancel).await {
                 if let Some(ct) = &head.content_type {
                     let ct_lower = ct.to_ascii_lowercase();
                     if ct_lower.contains("mpegurl") {
+                        let fetch_url = head.final_url.as_str();
                         let text = http
-                            .get_text(url_str, &options.extra_headers, cancel)
+                            .get_text(fetch_url, &options.extra_headers, cancel)
                             .await?;
-                        let info = build_hls_mediainfo(url, &text, options)?;
+                        let base = Url::parse(fetch_url).unwrap_or_else(|_| url.clone());
+                        let info = build_hls_mediainfo(&base, &text, options)?;
                         return Ok(ExtractResult::Video(Box::new(info)));
                     }
                     if ct_lower.contains("dash+xml") {
+                        let fetch_url = head.final_url.as_str();
                         let xml = http
-                            .get_text(url_str, &options.extra_headers, cancel)
+                            .get_text(fetch_url, &options.extra_headers, cancel)
                             .await?;
-                        let info = build_dash_mediainfo(url, &xml, options)?;
+                        let base = Url::parse(fetch_url).unwrap_or_else(|_| url.clone());
+                        let info = build_dash_mediainfo(&base, &xml, options)?;
                         return Ok(ExtractResult::Video(Box::new(info)));
                     }
                     if ct_lower.starts_with("video/")
@@ -117,6 +122,9 @@ impl Extractor for GenericExtractor {
                         })));
                     }
                 }
+                if head.final_url != url_str {
+                    effective_url = Some(head.final_url);
+                }
             } else if let Some(ext) = guess_media_ext_from_path(path_str) {
                 let id = derive_id_from_url(url);
                 return Ok(ExtractResult::Video(Box::new(MediaInfo {
@@ -141,10 +149,16 @@ impl Extractor for GenericExtractor {
             }
 
             // Fallback: fetch HTML and parse OG / JSON-LD / HTML5 video tags / embedded manifests
+            let html_fetch_url = effective_url.as_deref().unwrap_or(url_str);
             let html = http
-                .get_text(url_str, &options.extra_headers, cancel)
+                .get_text(html_fetch_url, &options.extra_headers, cancel)
                 .await?;
-            let info = parse_html_media(url, &html, &options.extra_headers)?;
+            let base_url = effective_url.as_deref().and_then(|u| Url::parse(u).ok());
+            let info = parse_html_media(
+                base_url.as_ref().unwrap_or(url),
+                &html,
+                &options.extra_headers,
+            )?;
             Ok(ExtractResult::Video(Box::new(info)))
         })
     }
@@ -176,7 +190,7 @@ fn build_hls_mediainfo(
                     tbr: v.bandwidth.map(|b| b as f64 / 1000.0),
                     manifest_url: Some(url.to_string()),
                     http_headers: options.extra_headers.clone(),
-                    hls_variant: Some(v),
+                    hls_variant: Some(Box::new(v)),
                     ..Default::default()
                 });
             }
@@ -254,7 +268,7 @@ fn build_dash_mediainfo(
             language: rep.language.clone(),
             manifest_url: Some(url.to_string()),
             http_headers: options.extra_headers.clone(),
-            dash_representation: Some(rep),
+            dash_representation: Some(Box::new(rep)),
             ..Default::default()
         });
     }
@@ -312,28 +326,32 @@ pub fn parse_html_media(
             extract_html_attr(attrs, "property").or_else(|| extract_html_attr(attrs, "name"));
         let content = extract_html_attr(attrs, "content");
         if let (Some(p), Some(c)) = (prop, content) {
-            match p.to_ascii_lowercase().as_str() {
-                "og:title" if title.is_none() => title = Some(html_unescape(&c)),
-                "og:description" | "description" if description.is_none() => {
-                    description = Some(html_unescape(&c));
+            if p.eq_ignore_ascii_case("og:title") {
+                if title.is_none() {
+                    title = Some(html_unescape(c));
                 }
-                "og:image" => {
-                    if let Ok(resolved) = base_url.join(&c) {
-                        thumbnails.push(Thumbnail {
-                            url: resolved.to_string(),
-                            ..Default::default()
-                        });
-                    }
+            } else if p.eq_ignore_ascii_case("og:description")
+                || p.eq_ignore_ascii_case("description")
+            {
+                if description.is_none() {
+                    description = Some(html_unescape(c));
                 }
-                "og:video" | "og:video:url" | "og:video:secure_url" => {
-                    if let Ok(resolved) = base_url.join(&c) {
-                        let u = resolved.to_string();
-                        if seen_urls.insert(u.clone()) {
-                            formats.push(format_from_url(&u, formats.len(), extra_headers));
-                        }
-                    }
+            } else if p.eq_ignore_ascii_case("og:image") {
+                if let Ok(resolved) = base_url.join(c) {
+                    thumbnails.push(Thumbnail {
+                        url: resolved.to_string(),
+                        ..Default::default()
+                    });
                 }
-                _ => {}
+            } else if (p.eq_ignore_ascii_case("og:video")
+                || p.eq_ignore_ascii_case("og:video:url")
+                || p.eq_ignore_ascii_case("og:video:secure_url"))
+                && let Ok(resolved) = base_url.join(c)
+            {
+                let u = resolved.to_string();
+                if seen_urls.insert(u.clone()) {
+                    formats.push(format_from_url(&u, formats.len(), extra_headers));
+                }
             }
         }
     }
@@ -480,28 +498,66 @@ fn format_from_url(url: &str, idx: usize, headers: &BTreeMap<String, String>) ->
     }
 }
 
-fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    let needle = format!("{name}=");
-    let pos = lower.find(&needle)?;
-    let after = attrs[pos + needle.len()..].trim_start();
-    let quote = after.chars().next()?;
-    if quote == '"' || quote == '\'' {
-        let rest = &after[1..];
-        let end = rest.find(quote)?;
-        Some(rest[..end].to_owned())
-    } else {
-        let end = after.find(char::is_whitespace).unwrap_or(after.len());
-        Some(after[..end].to_owned())
+fn extract_html_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let name_bytes = name.as_bytes();
+    let nlen = name_bytes.len();
+    if bytes.len() <= nlen {
+        return None;
     }
+
+    let mut i = 0_usize;
+    while i + nlen < bytes.len() {
+        if bytes[i..i + nlen].eq_ignore_ascii_case(name_bytes)
+            && bytes[i + nlen] == b'='
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
+            let after = attrs[i + nlen + 1..].trim_start();
+            let first = *after.as_bytes().first()?;
+            if first == b'"' || first == b'\'' {
+                let rest = &after[1..];
+                let end = rest.find(first as char)?;
+                return Some(&rest[..end]);
+            }
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            return Some(&after[..end]);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn html_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        if let Some(after) = rest.strip_prefix("&amp;") {
+            out.push('&');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&quot;") {
+            out.push('"');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&#39;") {
+            out.push('\'');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&lt;") {
+            out.push('<');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&gt;") {
+            out.push('>');
+            rest = after;
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn derive_id_from_url(url: &Url) -> String {

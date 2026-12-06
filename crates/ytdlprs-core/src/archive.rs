@@ -23,9 +23,17 @@ impl DownloadArchive {
 
         if path.exists() {
             let file = File::open(&path)?;
-            let reader = BufReader::new(file);
-            for line in reader.lines() {
-                let line = line?;
+            if let Ok(meta) = file.metadata() {
+                let est = (meta.len() / 24) as usize;
+                entries.reserve(est);
+            }
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') {
                     continue;
@@ -44,15 +52,27 @@ impl DownloadArchive {
 
     #[must_use]
     pub fn contains(&self, extractor: &str, id: &str) -> bool {
+        let needed = extractor.len() + 1 + id.len();
+        if needed <= 128 {
+            let mut buf = [0u8; 128];
+            for (dst, &src) in buf[..extractor.len()].iter_mut().zip(extractor.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            buf[extractor.len()] = b' ';
+            buf[extractor.len() + 1..needed].copy_from_slice(id.as_bytes());
+            if let Ok(key) = std::str::from_utf8(&buf[..needed]) {
+                return self.entries.contains(key);
+            }
+        }
         let key = make_key(extractor, id);
         self.entries.contains(&key)
     }
 
     pub fn record(&mut self, extractor: &str, id: &str) -> Result<(), CoreError> {
-        let key = make_key(extractor, id);
-        if !self.entries.insert(key.clone()) {
+        if self.contains(extractor, id) {
             return Ok(());
         }
+        let key = make_key(extractor, id);
 
         if let Some(path) = &self.path {
             if let Some(parent) = path.parent()
@@ -65,6 +85,7 @@ impl DownloadArchive {
             file.flush()?;
         }
 
+        self.entries.insert(key);
         Ok(())
     }
 

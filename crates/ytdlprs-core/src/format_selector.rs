@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::error::CoreError;
@@ -82,7 +83,7 @@ impl FormatSelector {
         formats: &[Format],
         sort_spec: Option<&FormatSortSpec>,
     ) -> Result<Vec<DownloadSelection>, CoreError> {
-        let mut sorted: Vec<Format> = formats.to_vec();
+        let mut sorted: Vec<&Format> = formats.iter().collect();
         sorted.sort_by(|a, b| compare_formats(a, b, sort_spec));
 
         let res = self.eval_sorted(&sorted)?;
@@ -94,7 +95,7 @@ impl FormatSelector {
         Ok(res)
     }
 
-    fn eval_sorted(&self, sorted: &[Format]) -> Result<Vec<DownloadSelection>, CoreError> {
+    fn eval_sorted(&self, sorted: &[&Format]) -> Result<Vec<DownloadSelection>, CoreError> {
         match self {
             Self::Comma(items) => {
                 let mut out = Vec::new();
@@ -141,66 +142,96 @@ impl FormatSelector {
                 Ok(vec![DownloadSelection::Merge { video, audio }])
             }
             Self::Kind { kind, filters } => {
-                let filtered: Vec<&Format> = sorted
-                    .iter()
-                    .filter(|f| filters.iter().all(|flt| flt.matches(f)))
-                    .collect();
-
-                let mut matching: Vec<&Format> = match kind {
-                    SelectorKind::Best | SelectorKind::Worst => {
-                        // Prefer formats with both video and audio; fallback to all filtered if none
-                        let muxed: Vec<&Format> =
-                            filtered.iter().copied().filter(|f| f.is_muxed()).collect();
-                        if muxed.is_empty() { filtered } else { muxed }
-                    }
-                    SelectorKind::BestVideo | SelectorKind::WorstVideo => {
-                        filtered.into_iter().filter(|f| f.is_video_only()).collect()
-                    }
-                    SelectorKind::BestAudio | SelectorKind::WorstAudio => {
-                        filtered.into_iter().filter(|f| f.is_audio_only()).collect()
-                    }
-                    SelectorKind::BestVideoStar | SelectorKind::WorstVideoStar => {
-                        filtered.into_iter().filter(|f| f.has_video()).collect()
-                    }
-                    SelectorKind::BestAudioStar | SelectorKind::WorstAudioStar => {
-                        filtered.into_iter().filter(|f| f.has_audio()).collect()
-                    }
-                    SelectorKind::All => filtered,
-                };
-
-                if matching.is_empty() {
-                    return Err(CoreError::NoMatchingFormat(format!(
-                        "no formats matched {kind:?}"
-                    )));
-                }
-
+                let matches_filters = |f: &&Format| filters.iter().all(|flt| flt.matches(f));
                 match kind {
-                    SelectorKind::All => Ok(matching
-                        .into_iter()
-                        .cloned()
-                        .map(DownloadSelection::Single)
-                        .collect()),
-                    SelectorKind::Worst
-                    | SelectorKind::WorstVideo
-                    | SelectorKind::WorstAudio
-                    | SelectorKind::WorstVideoStar
-                    | SelectorKind::WorstAudioStar => {
-                        let last = matching.pop().expect("non-empty");
-                        Ok(vec![DownloadSelection::Single(last.clone())])
+                    SelectorKind::All => {
+                        let out: Vec<DownloadSelection> = sorted
+                            .iter()
+                            .copied()
+                            .filter(|f| matches_filters(f))
+                            .cloned()
+                            .map(DownloadSelection::Single)
+                            .collect();
+                        if out.is_empty() {
+                            return Err(CoreError::NoMatchingFormat(format!(
+                                "no formats matched {kind:?}"
+                            )));
+                        }
+                        Ok(out)
                     }
-                    SelectorKind::Best
-                    | SelectorKind::BestVideo
+                    SelectorKind::Best => {
+                        let mut first_filtered: Option<&Format> = None;
+                        for &f in sorted {
+                            if !matches_filters(&f) {
+                                continue;
+                            }
+                            if f.is_muxed() {
+                                return Ok(vec![DownloadSelection::Single(f.clone())]);
+                            }
+                            if first_filtered.is_none() {
+                                first_filtered = Some(f);
+                            }
+                        }
+                        first_filtered
+                            .map(|f| vec![DownloadSelection::Single(f.clone())])
+                            .ok_or_else(|| {
+                                CoreError::NoMatchingFormat(format!("no formats matched {kind:?}"))
+                            })
+                    }
+                    SelectorKind::Worst => {
+                        let mut last_filtered: Option<&Format> = None;
+                        for &f in sorted.iter().rev() {
+                            if !matches_filters(&f) {
+                                continue;
+                            }
+                            if f.is_muxed() {
+                                return Ok(vec![DownloadSelection::Single(f.clone())]);
+                            }
+                            if last_filtered.is_none() {
+                                last_filtered = Some(f);
+                            }
+                        }
+                        last_filtered
+                            .map(|f| vec![DownloadSelection::Single(f.clone())])
+                            .ok_or_else(|| {
+                                CoreError::NoMatchingFormat(format!("no formats matched {kind:?}"))
+                            })
+                    }
+                    SelectorKind::BestVideo
                     | SelectorKind::BestAudio
                     | SelectorKind::BestVideoStar
                     | SelectorKind::BestAudioStar => {
-                        let first = matching.into_iter().next().expect("non-empty");
-                        Ok(vec![DownloadSelection::Single(first.clone())])
+                        let pred = kind_predicate(*kind);
+                        sorted
+                            .iter()
+                            .copied()
+                            .find(|f| pred(f) && matches_filters(f))
+                            .map(|f| vec![DownloadSelection::Single(f.clone())])
+                            .ok_or_else(|| {
+                                CoreError::NoMatchingFormat(format!("no formats matched {kind:?}"))
+                            })
+                    }
+                    SelectorKind::WorstVideo
+                    | SelectorKind::WorstAudio
+                    | SelectorKind::WorstVideoStar
+                    | SelectorKind::WorstAudioStar => {
+                        let pred = kind_predicate(*kind);
+                        sorted
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|f| pred(f) && matches_filters(f))
+                            .map(|f| vec![DownloadSelection::Single(f.clone())])
+                            .ok_or_else(|| {
+                                CoreError::NoMatchingFormat(format!("no formats matched {kind:?}"))
+                            })
                     }
                 }
             }
             Self::Id { id, filters } => {
                 let found = sorted
                     .iter()
+                    .copied()
                     .find(|f| f.format_id == *id && filters.iter().all(|flt| flt.matches(f)));
                 match found {
                     Some(f) => Ok(vec![DownloadSelection::Single(f.clone())]),
@@ -222,10 +253,24 @@ pub fn select_formats(
     parsed.evaluate(formats, sort_spec)
 }
 
+fn kind_predicate(kind: SelectorKind) -> fn(&Format) -> bool {
+    match kind {
+        SelectorKind::BestVideo | SelectorKind::WorstVideo => Format::is_video_only,
+        SelectorKind::BestAudio | SelectorKind::WorstAudio => Format::is_audio_only,
+        SelectorKind::BestVideoStar | SelectorKind::WorstVideoStar => Format::has_video,
+        SelectorKind::BestAudioStar | SelectorKind::WorstAudioStar => Format::has_audio,
+        SelectorKind::Best | SelectorKind::Worst | SelectorKind::All => |_| true,
+    }
+}
+
 impl FormatFilter {
     #[must_use]
     pub fn matches(&self, format: &Format) -> bool {
-        let field_name = self.field.to_ascii_lowercase();
+        let field_name: Cow<'_, str> = if self.field.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(self.field.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(self.field.as_str())
+        };
         match self.op {
             FilterOp::Exists => Self::field_exists(format, &field_name),
             FilterOp::NotExists => !Self::field_exists(format, &field_name),
@@ -241,7 +286,7 @@ impl FormatFilter {
                         };
                         compare_f64(&self.op, actual, target)
                     }
-                    FieldValue::Text(actual) => compare_text(&self.op, &actual, expected),
+                    FieldValue::Text(actual) => compare_text(&self.op, actual, expected),
                 }
             }
         }
@@ -252,13 +297,13 @@ impl FormatFilter {
     }
 }
 
-enum FieldValue {
+enum FieldValue<'a> {
     None,
     Number(f64),
-    Text(String),
+    Text(&'a str),
 }
 
-fn get_field_value(f: &Format, field: &str) -> FieldValue {
+fn get_field_value<'a>(f: &'a Format, field: &str) -> FieldValue<'a> {
     match field {
         "width" => f
             .width
@@ -282,27 +327,27 @@ fn get_field_value(f: &Format, field: &str) -> FieldValue {
             .effective_filesize()
             .map_or(FieldValue::None, |v| FieldValue::Number(v as f64)),
         "quality" => f.quality.map_or(FieldValue::None, FieldValue::Number),
-        "ext" => FieldValue::Text(f.ext.clone()),
-        "format_id" | "id" => FieldValue::Text(f.format_id.clone()),
+        "ext" => FieldValue::Text(f.ext.as_str()),
+        "format_id" | "id" => FieldValue::Text(f.format_id.as_str()),
         "format_note" => f
             .format_note
-            .as_ref()
-            .map_or(FieldValue::None, |v| FieldValue::Text(v.clone())),
+            .as_deref()
+            .map_or(FieldValue::None, FieldValue::Text),
         "vcodec" => f
             .vcodec
-            .as_ref()
+            .as_deref()
             .filter(|v| !v.eq_ignore_ascii_case("none"))
-            .map_or(FieldValue::None, |v| FieldValue::Text(v.clone())),
+            .map_or(FieldValue::None, FieldValue::Text),
         "acodec" => f
             .acodec
-            .as_ref()
+            .as_deref()
             .filter(|v| !v.eq_ignore_ascii_case("none"))
-            .map_or(FieldValue::None, |v| FieldValue::Text(v.clone())),
-        "protocol" | "proto" => FieldValue::Text(f.protocol.as_str().to_owned()),
+            .map_or(FieldValue::None, FieldValue::Text),
+        "protocol" | "proto" => FieldValue::Text(f.protocol.as_str()),
         "language" | "lang" => f
             .language
-            .as_ref()
-            .map_or(FieldValue::None, |v| FieldValue::Text(v.clone())),
+            .as_deref()
+            .map_or(FieldValue::None, FieldValue::Text),
         _ => FieldValue::None,
     }
 }
@@ -321,15 +366,25 @@ fn compare_f64(op: &FilterOp, actual: f64, target: f64) -> bool {
 }
 
 fn compare_text(op: &FilterOp, actual: &str, expected: &str) -> bool {
-    let a = actual.to_ascii_lowercase();
-    let e = expected.to_ascii_lowercase();
+    let a = actual.as_bytes();
+    let e = expected.as_bytes();
     match op {
-        FilterOp::Eq => a == e,
-        FilterOp::Ne => a != e,
-        FilterOp::StartsWith => a.starts_with(&e),
-        FilterOp::EndsWith => a.ends_with(&e),
-        FilterOp::Contains => a.contains(&e),
+        FilterOp::Eq => actual.eq_ignore_ascii_case(expected),
+        FilterOp::Ne => !actual.eq_ignore_ascii_case(expected),
+        FilterOp::StartsWith => a.len() >= e.len() && a[..e.len()].eq_ignore_ascii_case(e),
+        FilterOp::EndsWith => a.len() >= e.len() && a[a.len() - e.len()..].eq_ignore_ascii_case(e),
+        FilterOp::Contains => e.is_empty() || a.windows(e.len()).any(|w| w.eq_ignore_ascii_case(e)),
         _ => false,
+    }
+}
+
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    {
+        Some(&s[..s.len() - suffix.len()])
+    } else {
+        None
     }
 }
 
@@ -339,32 +394,28 @@ pub fn parse_numeric_with_suffix(s: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    let lower = s.to_ascii_lowercase();
-    let (num_str, mult) = if let Some(n) = lower
-        .strip_suffix("gib")
-        .or_else(|| lower.strip_suffix("gb"))
+    let (num_str, mult) = if let Some(n) =
+        strip_suffix_ignore_ascii_case(s, "gib").or_else(|| strip_suffix_ignore_ascii_case(s, "gb"))
     {
         (n, 1_073_741_824.0)
-    } else if let Some(n) = lower
-        .strip_suffix("mib")
-        .or_else(|| lower.strip_suffix("mb"))
+    } else if let Some(n) =
+        strip_suffix_ignore_ascii_case(s, "mib").or_else(|| strip_suffix_ignore_ascii_case(s, "mb"))
     {
         (n, 1_048_576.0)
-    } else if let Some(n) = lower
-        .strip_suffix("kib")
-        .or_else(|| lower.strip_suffix("kb"))
+    } else if let Some(n) =
+        strip_suffix_ignore_ascii_case(s, "kib").or_else(|| strip_suffix_ignore_ascii_case(s, "kb"))
     {
         (n, 1024.0)
-    } else if let Some(n) = lower.strip_suffix('g') {
+    } else if let Some(n) = strip_suffix_ignore_ascii_case(s, "g") {
         (n, 1_073_741_824.0)
-    } else if let Some(n) = lower.strip_suffix('m') {
+    } else if let Some(n) = strip_suffix_ignore_ascii_case(s, "m") {
         (n, 1_048_576.0)
-    } else if let Some(n) = lower.strip_suffix('k') {
+    } else if let Some(n) = strip_suffix_ignore_ascii_case(s, "k") {
         (n, 1024.0)
-    } else if let Some(n) = lower.strip_suffix('b') {
+    } else if let Some(n) = strip_suffix_ignore_ascii_case(s, "b") {
         (n, 1.0)
     } else {
-        (lower.as_str(), 1.0)
+        (s, 1.0)
     };
     let val: f64 = num_str.trim().parse().ok()?;
     Some(val * mult)
@@ -560,7 +611,7 @@ fn parse_single_filter(expr: &str) -> Result<FormatFilter, CoreError> {
             };
             let value = strip_quotes(val_raw).to_owned();
             return Ok(FormatFilter {
-                field: field.to_owned(),
+                field: field.to_ascii_lowercase(),
                 op,
                 value: Some(value),
                 allow_missing,
@@ -576,14 +627,14 @@ fn parse_single_filter(expr: &str) -> Result<FormatFilter, CoreError> {
             )));
         }
         Ok(FormatFilter {
-            field: field.to_owned(),
+            field: field.to_ascii_lowercase(),
             op: FilterOp::NotExists,
             value: None,
             allow_missing: false,
         })
     } else {
         Ok(FormatFilter {
-            field: expr.to_owned(),
+            field: expr.to_ascii_lowercase(),
             op: FilterOp::Exists,
             value: None,
             allow_missing: false,

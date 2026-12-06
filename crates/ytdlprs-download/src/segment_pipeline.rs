@@ -21,7 +21,7 @@ pub async fn run_ordered_segment_pipeline<F>(
     concurrency: usize,
     initial_bytes: u64,
     max_filesize: Option<u64>,
-    writer: &mut BufWriter<File>,
+    file: File,
     progress: &Arc<ProgressState>,
     progress_cb: Option<&ProgressCallback>,
     cancel: &CancellationToken,
@@ -36,7 +36,7 @@ where
         workers,
         initial_bytes,
         max_filesize,
-        writer,
+        file,
         progress,
         progress_cb,
         cancel,
@@ -51,7 +51,7 @@ async fn run_bounded_window<F>(
     workers: usize,
     initial_bytes: u64,
     max_filesize: Option<u64>,
-    writer: &mut BufWriter<File>,
+    file: File,
     progress: &Arc<ProgressState>,
     progress_cb: Option<&ProgressCallback>,
     cancel: &CancellationToken,
@@ -64,66 +64,96 @@ where
     let (tx, mut rx) = mpsc::channel::<(usize, Bytes)>(workers * 2);
     let mut join_set: JoinSet<Result<(), DownloadError>> = JoinSet::new();
 
+    // Offload blocking buffered disk writes to a dedicated blocking task.
+    let (write_tx, mut write_rx) = mpsc::channel::<Bytes>(4);
+    let writer_handle = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+        while let Some(buf) = write_rx.blocking_recv() {
+            writer.write_all(&buf)?;
+        }
+        writer.flush()
+    });
+
     let max_in_flight = workers * 2;
     let mut next_spawn = 0_usize;
     let mut next_write = 0_usize;
     let mut reorder_buf: BTreeMap<usize, Bytes> = BTreeMap::new();
     let mut total_written = 0_u64;
-
     let mut tx_opt = Some(tx);
 
-    while next_spawn < total_segments && join_set.len() < max_in_flight {
-        let idx = next_spawn;
-        next_spawn += 1;
-        let fut = make_fetch(idx);
-        if let Some(sender) = &tx_opt {
-            spawn_segment_task(&mut join_set, &sem, sender, idx, fut, cancel.clone());
+    let refill = |next_spawn: &mut usize,
+                  next_write: usize,
+                  tx_opt: &mut Option<mpsc::Sender<(usize, Bytes)>>,
+                  join_set: &mut JoinSet<Result<(), DownloadError>>,
+                  make_fetch: &mut F| {
+        while *next_spawn < total_segments && (*next_spawn - next_write) < max_in_flight {
+            let Some(sender) = tx_opt.as_ref() else {
+                break;
+            };
+            let idx = *next_spawn;
+            *next_spawn += 1;
+            let fut = make_fetch(idx);
+            spawn_segment_task(join_set, &sem, sender, idx, fut, cancel.clone());
         }
-    }
+        if *next_spawn >= total_segments {
+            *tx_opt = None;
+        }
+    };
 
-    if next_spawn >= total_segments {
-        tx_opt = None;
-    }
+    refill(
+        &mut next_spawn,
+        next_write,
+        &mut tx_opt,
+        &mut join_set,
+        &mut make_fetch,
+    );
+
+    let mut pipeline_err: Option<DownloadError> = None;
 
     while next_write < total_segments {
         tokio::select! {
             () = cancel.cancelled() => {
                 join_set.abort_all();
-                return Err(DownloadError::Cancelled);
+                pipeline_err = Some(DownloadError::Cancelled);
+                break;
             }
             maybe_seg = rx.recv() => {
                 if let Some((idx, data)) = maybe_seg {
-                    progress.add_bytes(data.len() as u64, progress_cb);
-                    progress.inc_fragment(progress_cb);
+                    progress.record_fragment(data.len() as u64, progress_cb);
                     reorder_buf.insert(idx, data);
 
                     while let Some(buf) = reorder_buf.remove(&next_write) {
+                        let buf_len = buf.len() as u64;
                         if let Some(limit) = max_filesize
-                            && initial_bytes + total_written + buf.len() as u64 > limit
+                            && initial_bytes + total_written + buf_len > limit
                         {
                             join_set.abort_all();
-                            return Err(DownloadError::FileTooLarge {
+                            pipeline_err = Some(DownloadError::FileTooLarge {
                                 limit,
-                                actual: initial_bytes + total_written + buf.len() as u64,
+                                actual: initial_bytes + total_written + buf_len,
                             });
+                            break;
                         }
-                        writer.write_all(&buf)?;
-                        total_written += buf.len() as u64;
+                        if write_tx.send(buf).await.is_err() {
+                            join_set.abort_all();
+                            pipeline_err = Some(DownloadError::Failed(
+                                "segment writer closed unexpectedly".into(),
+                            ));
+                            break;
+                        }
+                        total_written += buf_len;
                         next_write += 1;
-
-                        if next_spawn < total_segments
-                            && reorder_buf.len() + join_set.len() < max_in_flight
-                            && let Some(sender) = &tx_opt
-                        {
-                            let spawn_idx = next_spawn;
-                            next_spawn += 1;
-                            let fut = make_fetch(spawn_idx);
-                            spawn_segment_task(&mut join_set, &sem, sender, spawn_idx, fut, cancel.clone());
-                            if next_spawn >= total_segments {
-                                tx_opt = None;
-                            }
-                        }
                     }
+                    if pipeline_err.is_some() {
+                        break;
+                    }
+                    refill(
+                        &mut next_spawn,
+                        next_write,
+                        &mut tx_opt,
+                        &mut join_set,
+                        &mut make_fetch,
+                    );
                 } else {
                     break;
                 }
@@ -131,29 +161,46 @@ where
             Some(res) = join_set.join_next(), if !join_set.is_empty() => {
                 match res {
                     Ok(Ok(())) => {
-                        if next_spawn < total_segments
-                            && join_set.len() < max_in_flight
-                            && let Some(sender) = &tx_opt
-                        {
-                            let spawn_idx = next_spawn;
-                            next_spawn += 1;
-                            let fut = make_fetch(spawn_idx);
-                            spawn_segment_task(&mut join_set, &sem, sender, spawn_idx, fut, cancel.clone());
-                            if next_spawn >= total_segments {
-                                tx_opt = None;
-                            }
-                        }
+                        refill(
+                            &mut next_spawn,
+                            next_write,
+                            &mut tx_opt,
+                            &mut join_set,
+                            &mut make_fetch,
+                        );
                     }
                     Ok(Err(e)) => {
                         join_set.abort_all();
-                        return Err(e);
+                        pipeline_err = Some(e);
+                        break;
                     }
                     Err(join_err) => {
                         join_set.abort_all();
-                        return Err(DownloadError::Failed(format!("segment worker panicked: {join_err}")));
+                        pipeline_err = Some(DownloadError::Failed(format!(
+                            "segment worker panicked: {join_err}"
+                        )));
+                        break;
                     }
                 }
             }
+        }
+    }
+
+    // Ensure writer task finishes and drops the File handle before returning (critical on Windows).
+    drop(write_tx);
+    let writer_res = writer_handle.await;
+
+    if let Some(err) = pipeline_err {
+        return Err(err);
+    }
+
+    match writer_res {
+        Ok(Ok(())) => {}
+        Ok(Err(io_err)) => return Err(DownloadError::Io(io_err)),
+        Err(join_err) => {
+            return Err(DownloadError::Failed(format!(
+                "segment writer task panicked: {join_err}"
+            )));
         }
     }
 
@@ -170,7 +217,6 @@ where
         }
     }
 
-    writer.flush()?;
     Ok(total_written)
 }
 

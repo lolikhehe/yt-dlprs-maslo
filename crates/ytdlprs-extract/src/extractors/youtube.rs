@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -174,6 +175,7 @@ impl Extractor for YouTubeExtractor {
 
             let mut best_info: Option<MediaInfo> = None;
             let mut last_reason: Option<String> = None;
+            let mut cached_watch_html: Option<String> = None;
 
             for spec in client_order {
                 if cancel.is_cancelled() {
@@ -195,6 +197,7 @@ impl Extractor for YouTubeExtractor {
                                     &ciphers,
                                     None,
                                     solve_n_param,
+                                    &mut cached_watch_html,
                                     http,
                                     options,
                                     js_solver,
@@ -236,22 +239,31 @@ impl Extractor for YouTubeExtractor {
             }
 
             // Fallback: HTML watch page ytInitialPlayerResponse
-            let watch_url = format!(
-                "https://www.youtube.com/watch?v={video_id}&bpctr=9999999999&has_verified=1"
-            );
-            if let Ok(html) = http
-                .get_text(&watch_url, &options.extra_headers, cancel)
-                .await
-                && let Some(player_json) = extract_initial_player_response(&html)
+            if cached_watch_html.is_none() {
+                let watch_url = format!(
+                    "https://www.youtube.com/watch?v={video_id}&bpctr=9999999999&has_verified=1"
+                );
+                if let Ok(html) = http
+                    .get_text(&watch_url, &options.extra_headers, cancel)
+                    .await
+                {
+                    cached_watch_html = Some(html);
+                }
+            }
+            let html_player = cached_watch_html.as_deref().and_then(|html| {
+                extract_initial_player_response(html)
+                    .map(|player_json| (player_json, extract_player_js_url(html)))
+            });
+            if let Some((player_json, player_js)) = html_player
                 && let Ok((mut info, ciphers)) =
                     parse_player_response(&video_id, url.as_str(), &player_json, None)
             {
-                let player_js = extract_player_js_url(&html);
                 resolve_js_challenges(
                     &mut info,
                     &ciphers,
                     player_js.as_deref(),
                     true,
+                    &mut cached_watch_html,
                     http,
                     options,
                     js_solver,
@@ -362,24 +374,47 @@ async fn expand_manifests(
     options: &ExtractOptions,
     cancel: &CancellationToken,
 ) {
-    let hls_url = info.formats.iter().find_map(|f| {
-        if f.protocol == Protocol::Hls {
-            Some(f.url.clone())
-        } else {
-            None
-        }
-    });
-    let dash_url = info.formats.iter().find_map(|f| {
-        if f.protocol == Protocol::Dash {
-            Some(f.url.clone())
-        } else {
-            None
-        }
-    });
+    let hls_url = if options.skip_hls_manifest {
+        None
+    } else {
+        info.formats.iter().find_map(|f| {
+            if f.protocol == Protocol::Hls {
+                Some(f.url.clone())
+            } else {
+                None
+            }
+        })
+    };
+    let dash_url = if options.skip_dash_manifest {
+        None
+    } else {
+        info.formats.iter().find_map(|f| {
+            if f.protocol == Protocol::Dash {
+                Some(f.url.clone())
+            } else {
+                None
+            }
+        })
+    };
 
-    if !options.skip_hls_manifest
-        && let Some(url) = hls_url
-        && let Ok(text) = http.get_text(&url, &info.http_headers, cancel).await
+    let (hls_text, dash_xml) = tokio::join!(
+        async {
+            if let Some(url) = hls_url.as_deref() {
+                http.get_text(url, &info.http_headers, cancel).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if let Some(url) = dash_url.as_deref() {
+                http.get_text(url, &info.http_headers, cancel).await.ok()
+            } else {
+                None
+            }
+        }
+    );
+
+    if let (Some(url), Some(text)) = (hls_url, hls_text)
         && let Ok(HlsPlaylist::Master(master)) = parse_hls_playlist(&text, &url)
     {
         for (idx, v) in master.variants.into_iter().enumerate() {
@@ -398,15 +433,13 @@ async fn expand_manifests(
                 tbr,
                 manifest_url: Some(url.clone()),
                 http_headers: info.http_headers.clone(),
-                hls_variant: Some(v),
+                hls_variant: Some(Box::new(v)),
                 ..Default::default()
             });
         }
     }
 
-    if !options.skip_dash_manifest
-        && let Some(url) = dash_url
-        && let Ok(xml) = http.get_text(&url, &info.http_headers, cancel).await
+    if let (Some(url), Some(xml)) = (dash_url, dash_xml)
         && let Ok(mpd) = parse_dash_mpd(&xml, &url)
     {
         for rep in mpd.representations {
@@ -444,7 +477,7 @@ async fn expand_manifests(
                 language: rep.language.clone(),
                 manifest_url: Some(url.clone()),
                 http_headers: info.http_headers.clone(),
-                dash_representation: Some(rep),
+                dash_representation: Some(Box::new(rep)),
                 ..Default::default()
             });
         }
@@ -743,12 +776,33 @@ fn extract_cipher_base_url(cipher: &str) -> Option<String> {
     None
 }
 
+const PLAYER_JS_TTL: Duration = Duration::from_secs(3600);
+
+fn player_js_cache() -> &'static tokio::sync::RwLock<Option<(Instant, String)>> {
+    static CACHE: OnceLock<tokio::sync::RwLock<Option<(Instant, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+async fn get_cached_player_js_url() -> Option<String> {
+    let guard = player_js_cache().read().await;
+    guard
+        .as_ref()
+        .filter(|(ts, _)| ts.elapsed() < PLAYER_JS_TTL)
+        .map(|(_, url)| url.clone())
+}
+
+async fn set_cached_player_js_url(url: String) {
+    let mut guard = player_js_cache().write().await;
+    *guard = Some((Instant::now(), url));
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve_js_challenges(
     info: &mut MediaInfo,
     ciphers: &[(usize, String)],
     initial_player_js: Option<&str>,
     solve_n_param: bool,
+    cached_watch_html: &mut Option<String>,
     http: &HttpClient,
     options: &ExtractOptions,
     js_solver: &Arc<dyn JsChallengeSolver>,
@@ -764,16 +818,30 @@ async fn resolve_js_challenges(
     }
 
     let mut player_url_owned = initial_player_js.map(str::to_owned);
+    if let Some(ref u) = player_url_owned {
+        set_cached_player_js_url(u.clone()).await;
+    } else {
+        player_url_owned = get_cached_player_js_url().await;
+    }
+
     if player_url_owned.is_none() {
-        let watch_url = format!(
-            "https://www.youtube.com/watch?v={}&bpctr=9999999999&has_verified=1",
-            info.id
-        );
-        if let Ok(html) = http
-            .get_text(&watch_url, &options.extra_headers, cancel)
-            .await
+        if cached_watch_html.is_none() {
+            let watch_url = format!(
+                "https://www.youtube.com/watch?v={}&bpctr=9999999999&has_verified=1",
+                info.id
+            );
+            if let Ok(html) = http
+                .get_text(&watch_url, &options.extra_headers, cancel)
+                .await
+            {
+                *cached_watch_html = Some(html);
+            }
+        }
+        if let Some(html) = cached_watch_html.as_deref()
+            && let Some(u) = extract_player_js_url(html)
         {
-            player_url_owned = extract_player_js_url(&html);
+            set_cached_player_js_url(u.clone()).await;
+            player_url_owned = Some(u);
         }
     }
 
@@ -808,23 +876,53 @@ async fn resolve_js_challenges(
     }
 
     if solve_n_param {
+        let mut solved_n: HashMap<String, Option<String>> = HashMap::new();
         for fmt in &mut info.formats {
             if fmt.needs_decipher {
                 continue;
             }
-            if let Some(n_val) = extract_n_query_param(&fmt.url)
-                && let Some(solved) = js_solver
-                    .decipher_n_param(player_url, &n_val, http, cancel)
-                    .await
-                && solved != n_val
-            {
-                fmt.url = replace_query_param(&fmt.url, "n", &solved);
+            if let Some(n_val) = extract_n_query_param(&fmt.url) {
+                let solved = if let Some(cached) = solved_n.get(&n_val) {
+                    cached.clone()
+                } else {
+                    let res = js_solver
+                        .decipher_n_param(player_url, &n_val, http, cancel)
+                        .await;
+                    solved_n.insert(n_val.clone(), res.clone());
+                    res
+                };
+                if let Some(solved) = solved
+                    && solved != n_val
+                {
+                    fmt.url = replace_query_param(&fmt.url, "n", &solved);
+                }
             }
         }
     }
 }
 
+fn is_query_unreserved(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
 fn extract_n_query_param(raw_url: &str) -> Option<String> {
+    let q_pos = raw_url.find('?')?;
+    let after_q = &raw_url[q_pos + 1..];
+    let query = after_q.split('#').next().unwrap_or(after_q);
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("n=") {
+            if !val.contains('%') && !val.contains('+') {
+                return Some(val.to_owned());
+            }
+            break;
+        } else if pair == "n" {
+            return Some(String::new());
+        }
+    }
+    if !query.contains('%') {
+        return None;
+    }
     let parsed = Url::parse(raw_url).ok()?;
     parsed
         .query_pairs()
@@ -833,6 +931,39 @@ fn extract_n_query_param(raw_url: &str) -> Option<String> {
 }
 
 fn replace_query_param(raw_url: &str, key: &str, new_val: &str) -> String {
+    if is_query_unreserved(key)
+        && is_query_unreserved(new_val)
+        && let Some(q_pos) = raw_url.find('?')
+    {
+        let query_start = q_pos + 1;
+        let query_end = raw_url[query_start..]
+            .find('#')
+            .map_or(raw_url.len(), |i| query_start + i);
+        let query = &raw_url[query_start..query_end];
+        let mut out = String::with_capacity(raw_url.len() + new_val.len());
+        out.push_str(&raw_url[..query_start]);
+        let mut replaced = false;
+        for (i, pair) in query.split('&').enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            if pair == key
+                || (pair.starts_with(key) && pair.as_bytes().get(key.len()) == Some(&b'='))
+            {
+                out.push_str(key);
+                out.push('=');
+                out.push_str(new_val);
+                replaced = true;
+            } else {
+                out.push_str(pair);
+            }
+        }
+        if replaced {
+            out.push_str(&raw_url[query_end..]);
+            return out;
+        }
+    }
+
     let Ok(mut parsed) = Url::parse(raw_url) else {
         return raw_url.to_owned();
     };
@@ -1412,8 +1543,7 @@ pub fn extract_initial_player_response(html: &str) -> Option<Value> {
 }
 
 fn slice_balanced_json(s: &str) -> Option<&str> {
-    let trimmed_offset = s.len() - s.trim_start().len();
-    let sub = &s[trimmed_offset..];
+    let sub = s.trim_start();
     if !sub.starts_with('{') {
         return None;
     }
@@ -1422,21 +1552,21 @@ fn slice_balanced_json(s: &str) -> Option<&str> {
     let mut in_string = false;
     let mut escaped = false;
 
-    for (idx, ch) in sub.char_indices() {
+    for (idx, &b) in sub.as_bytes().iter().enumerate() {
         if in_string {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 in_string = false;
             }
             continue;
         }
-        match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(&sub[..=idx]);

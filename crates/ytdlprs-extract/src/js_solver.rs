@@ -54,27 +54,31 @@ impl NativeSignatureSolver {
     #[must_use]
     pub fn solve_signature(player_js: &str, sig: &str) -> Option<String> {
         let ops = extract_sig_ops(player_js)?;
-        let mut chars: Vec<char> = sig.chars().collect();
-        for op in ops {
-            match op {
-                SigOp::Reverse => chars.reverse(),
-                SigOp::Splice(n) => {
-                    if n < chars.len() {
-                        chars.drain(0..n);
-                    } else {
-                        chars.clear();
-                    }
+        Some(apply_sig_ops(&ops, sig))
+    }
+}
+
+fn apply_sig_ops(ops: &[SigOp], sig: &str) -> String {
+    let mut chars: Vec<char> = sig.chars().collect();
+    for &op in ops {
+        match op {
+            SigOp::Reverse => chars.reverse(),
+            SigOp::Splice(n) => {
+                if n < chars.len() {
+                    chars.drain(0..n);
+                } else {
+                    chars.clear();
                 }
-                SigOp::Swap(idx) => {
-                    if !chars.is_empty() {
-                        let target = idx % chars.len();
-                        chars.swap(0, target);
-                    }
+            }
+            SigOp::Swap(idx) => {
+                if !chars.is_empty() {
+                    let target = idx % chars.len();
+                    chars.swap(0, target);
                 }
             }
         }
-        Some(chars.into_iter().collect())
     }
+    chars.into_iter().collect()
 }
 
 fn extract_sig_ops(js: &str) -> Option<Vec<SigOp>> {
@@ -115,12 +119,7 @@ fn extract_sig_ops(js: &str) -> Option<Vec<SigOp>> {
     }
 
     let helper_name = calls[0].0;
-    let obj_pattern = format!(
-        r"(?s)var\s+{}\s*=\s*\{{(.*?)\}};",
-        regex::escape(helper_name)
-    );
-    let obj_re = Regex::new(&obj_pattern).ok()?;
-    let obj_body = obj_re.captures(js)?.get(1)?.as_str();
+    let obj_body = find_helper_object_body(js, helper_name)?;
 
     let method_re = HELPER_OBJ_RE.get_or_init(|| {
         Regex::new(r"(?s)([A-Za-z0-9_$]+)\s*:\s*function\([^)]*\)\s*\{([^}]*)\}").expect("regex")
@@ -158,6 +157,88 @@ enum SigOpKind {
     Swap,
 }
 
+fn find_helper_object_body<'a>(js: &'a str, helper_name: &str) -> Option<&'a str> {
+    let mut search_from = 0_usize;
+    while let Some(rel) = js[search_from..].find("var") {
+        let var_pos = search_from + rel;
+        search_from = var_pos + 3;
+        // Must have whitespace right after `var`
+        let rest = &js[var_pos + 3..];
+        let after_ws = rest.trim_start();
+        if after_ws.len() == rest.len() {
+            continue;
+        }
+        let Some(after_name) = after_ws.strip_prefix(helper_name) else {
+            continue;
+        };
+        let after_eq = after_name.trim_start();
+        let Some(after_eq) = after_eq.strip_prefix('=') else {
+            continue;
+        };
+        let after_brace = after_eq.trim_start();
+        let Some(body_start) = after_brace.strip_prefix('{') else {
+            continue;
+        };
+        if let Some(end_idx) = body_start.find("};") {
+            return Some(&body_start[..end_idx]);
+        }
+    }
+    None
+}
+
+struct CompiledPlayer {
+    sig_ops: Option<Vec<SigOp>>,
+    sig_fn_code: Option<String>,
+    n_fn_code: Option<String>,
+}
+
+impl CompiledPlayer {
+    fn from_js(js: &str) -> Self {
+        let sig_ops = extract_sig_ops(js);
+        let sig_fn_code = if sig_ops.is_some() {
+            None
+        } else {
+            extract_sig_function_code(js)
+        };
+        let n_fn_code = extract_n_function_code(js);
+        Self {
+            sig_ops,
+            sig_fn_code,
+            n_fn_code,
+        }
+    }
+}
+
+struct BoaJob {
+    script: String,
+    reply: tokio::sync::oneshot::Sender<Option<String>>,
+}
+
+fn boa_worker_tx() -> &'static tokio::sync::mpsc::Sender<BoaJob> {
+    static WORKER: OnceLock<tokio::sync::mpsc::Sender<BoaJob>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<BoaJob>(32);
+        let _ = std::thread::Builder::new()
+            .name("ytdlprs-boa".into())
+            .spawn(move || {
+                let mut ctx = Context::default();
+                ctx.runtime_limits_mut().set_loop_iteration_limit(200_000);
+                ctx.runtime_limits_mut().set_recursion_limit(256);
+                while let Some(job) = rx.blocking_recv() {
+                    let result = match ctx.eval(Source::from_bytes(&job.script)) {
+                        Ok(val) if val.is_string() => val
+                            .to_string(&mut ctx)
+                            .ok()
+                            .map(|s| s.to_std_string_escaped()),
+                        _ => None,
+                    };
+                    let _ = job.reply.send(result);
+                }
+            });
+        tx
+    })
+}
+
 #[derive(Debug, Clone)]
 enum DiscoveredRuntime {
     Node(PathBuf),
@@ -182,21 +263,26 @@ pub fn eval_in_boa(script: &str) -> Option<String> {
 
 pub struct CompositeJsSolver {
     mode: JsRuntimeMode,
-    runtime: Option<DiscoveredRuntime>,
-    player_cache: Arc<Mutex<HashMap<String, String>>>,
+    runtime: OnceLock<Option<DiscoveredRuntime>>,
+    player_cache: Arc<Mutex<HashMap<String, Arc<CompiledPlayer>>>>,
     n_cache: Arc<Mutex<HashMap<(String, String), String>>>,
 }
 
 impl CompositeJsSolver {
     #[must_use]
     pub fn new(mode: JsRuntimeMode) -> Self {
-        let runtime = discover_runtime(mode);
         Self {
             mode,
-            runtime,
+            runtime: OnceLock::new(),
             player_cache: Arc::new(Mutex::new(HashMap::new())),
             n_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn resolved_runtime(&self) -> Option<&DiscoveredRuntime> {
+        self.runtime
+            .get_or_init(|| discover_runtime(self.mode))
+            .as_ref()
     }
 
     #[must_use]
@@ -205,20 +291,20 @@ impl CompositeJsSolver {
             JsRuntimeMode::None => "none",
             JsRuntimeMode::Embedded => "boa",
             JsRuntimeMode::Node => {
-                if matches!(self.runtime, Some(DiscoveredRuntime::Node(_))) {
+                if matches!(self.resolved_runtime(), Some(DiscoveredRuntime::Node(_))) {
                     "node"
                 } else {
                     "none"
                 }
             }
             JsRuntimeMode::Deno => {
-                if matches!(self.runtime, Some(DiscoveredRuntime::Deno(_))) {
+                if matches!(self.resolved_runtime(), Some(DiscoveredRuntime::Deno(_))) {
                     "deno"
                 } else {
                     "none"
                 }
             }
-            JsRuntimeMode::Auto => match self.runtime {
+            JsRuntimeMode::Auto => match self.resolved_runtime() {
                 Some(DiscoveredRuntime::Deno(_)) => "boa+deno",
                 Some(DiscoveredRuntime::Node(_)) => "boa+node",
                 None => "boa",
@@ -226,19 +312,19 @@ impl CompositeJsSolver {
         }
     }
 
-    async fn get_player_js(
+    async fn get_compiled_player(
         &self,
         player_url: &str,
         http: &HttpClient,
         cancel: &CancellationToken,
-    ) -> Option<String> {
+    ) -> Option<Arc<CompiledPlayer>> {
         if player_url.is_empty() {
             return None;
         }
         {
             let guard = self.player_cache.lock().await;
-            if let Some(js) = guard.get(player_url) {
-                return Some(js.clone());
+            if let Some(player) = guard.get(player_url) {
+                return Some(Arc::clone(player));
             }
         }
 
@@ -254,20 +340,25 @@ impl CompositeJsSolver {
             .get_text(&full_url, &BTreeMap::new(), cancel)
             .await
             .ok()?;
+        let compiled = Arc::new(CompiledPlayer::from_js(&js));
+        drop(js);
         let mut guard = self.player_cache.lock().await;
-        guard.insert(player_url.to_owned(), js.clone());
-        Some(js)
+        guard.insert(player_url.to_owned(), Arc::clone(&compiled));
+        Some(compiled)
     }
 
     async fn eval_boa_async(&self, expr_script: String) -> Option<String> {
-        tokio::task::spawn_blocking(move || eval_in_boa(&expr_script))
-            .await
-            .ok()
-            .flatten()
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let job = BoaJob {
+            script: expr_script,
+            reply: reply_tx,
+        };
+        boa_worker_tx().send(job).await.ok()?;
+        reply_rx.await.ok().flatten()
     }
 
     async fn run_external_js_snippet(&self, script: &str) -> Option<String> {
-        let rt = self.runtime.as_ref()?;
+        let rt = self.resolved_runtime()?;
         let mut cmd = match rt {
             DiscoveredRuntime::Node(bin) => {
                 let mut c = Command::new(bin);
@@ -314,13 +405,13 @@ impl JsChallengeSolver for CompositeJsSolver {
             if self.mode == JsRuntimeMode::None {
                 return None;
             }
-            let js = self.get_player_js(player_url, http, cancel).await?;
+            let player = self.get_compiled_player(player_url, http, cancel).await?;
             // Tier 1: Zero-overhead pure-Rust signature interpreter
-            if let Some(solved) = NativeSignatureSolver::solve_signature(&js, sig) {
-                return Some(solved);
+            if let Some(ops) = &player.sig_ops {
+                return Some(apply_sig_ops(ops, sig));
             }
             // Tier 2: In-process Boa JS execution if signature function pattern matched
-            if let Some(fn_code) = extract_sig_function_code(&js)
+            if let Some(fn_code) = &player.sig_fn_code
                 && let Ok(escaped_sig) = serde_json::to_string(sig)
             {
                 let expr = format!("({fn_code})({escaped_sig})");
@@ -352,8 +443,8 @@ impl JsChallengeSolver for CompositeJsSolver {
                 }
             }
 
-            if let Some(js) = self.get_player_js(player_url, http, cancel).await
-                && let Some(fn_code) = extract_n_function_code(&js)
+            if let Some(player) = self.get_compiled_player(player_url, http, cancel).await
+                && let Some(fn_code) = &player.n_fn_code
                 && let Ok(escaped_n) = serde_json::to_string(n)
             {
                 // Prefer pure-Rust in-process Boa engine when Auto or Embedded
@@ -370,7 +461,7 @@ impl JsChallengeSolver for CompositeJsSolver {
                 if matches!(
                     self.mode,
                     JsRuntimeMode::Auto | JsRuntimeMode::Node | JsRuntimeMode::Deno
-                ) && self.runtime.is_some()
+                ) && self.resolved_runtime().is_some()
                 {
                     let snippet = format!(
                         "const fn = {fn_code};\nconst res = fn({escaped_n});\nif (typeof res === 'string') console.log(res);"
@@ -383,7 +474,10 @@ impl JsChallengeSolver for CompositeJsSolver {
                 }
             }
 
-            Some(n.to_owned())
+            let passthrough = n.to_owned();
+            let mut guard = self.n_cache.lock().await;
+            guard.insert(cache_key, passthrough.clone());
+            Some(passthrough)
         })
     }
 }

@@ -5,10 +5,12 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clap::Parser;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use ytdlprs_core::{
@@ -25,8 +27,49 @@ use ytdlprs_post::{Ffmpeg, native_mux_if_supported};
 use crate::cli::Args;
 use crate::output::{make_progress_callback, parse_rate, print_format_table};
 
-#[tokio::main]
-async fn main() -> ExitCode {
+struct LazyFfmpeg {
+    explicit: Option<PathBuf>,
+    cached: OnceLock<Option<Ffmpeg>>,
+}
+
+impl LazyFfmpeg {
+    fn new(explicit: Option<PathBuf>) -> Self {
+        Self {
+            explicit,
+            cached: OnceLock::new(),
+        }
+    }
+
+    fn get(&self) -> Option<&Ffmpeg> {
+        self.cached
+            .get_or_init(|| Ffmpeg::discover(self.explicit.as_deref()))
+            .as_ref()
+    }
+}
+
+enum CompiledPrintExpr {
+    Filepath,
+    WithFilepathPlaceholder(String),
+    Template(OutputTemplate),
+}
+
+fn compile_print_expressions(templates: &[String]) -> Result<Vec<CompiledPrintExpr>, String> {
+    let mut compiled = Vec::with_capacity(templates.len());
+    for raw in templates {
+        let expr = strip_print_when_prefix(raw.trim());
+        if expr.eq_ignore_ascii_case("filepath") || expr.eq_ignore_ascii_case("filename") {
+            compiled.push(CompiledPrintExpr::Filepath);
+        } else if expr.contains("%(filepath)s") || expr.contains("%(filename)s") {
+            compiled.push(CompiledPrintExpr::WithFilepathPlaceholder(expr.to_owned()));
+        } else {
+            let tmpl = OutputTemplate::parse(expr).map_err(|e| e.to_string())?;
+            compiled.push(CompiledPrintExpr::Template(tmpl));
+        }
+    }
+    Ok(compiled)
+}
+
+fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(a) => a,
         Err(e) => {
@@ -38,7 +81,7 @@ async fn main() -> ExitCode {
 
     init_tracing(args.quiet, args.verbose);
 
-    match run(args).await {
+    match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("ERROR: {err}");
@@ -63,7 +106,7 @@ fn init_tracing(quiet: bool, verbose: bool) {
         .try_init();
 }
 
-async fn run(args: Args) -> Result<(), String> {
+fn run(args: Args) -> Result<(), String> {
     let js_mode = JsRuntimeMode::parse(&args.js_runtime).ok_or_else(|| {
         format!(
             "invalid --js-runtime '{}'; expected one of: auto, embedded, node, deno, none",
@@ -107,6 +150,51 @@ async fn run(args: Args) -> Result<(), String> {
         default_headers.insert(k.trim().to_owned(), v.trim().to_owned());
     }
 
+    let sort_spec = args
+        .format_sort
+        .as_deref()
+        .map(FormatSortSpec::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let template = OutputTemplate::parse(&args.output).map_err(|e| e.to_string())?;
+    let compiled_prints = compile_print_expressions(&args.print_templates)?;
+
+    let worker_threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build async runtime: {e}"))?;
+
+    rt.block_on(run_async(
+        args,
+        registry,
+        playlist_items,
+        urls,
+        rate_limit_bytes_per_sec,
+        max_filesize,
+        ffmpeg_extra_args,
+        default_headers,
+        sort_spec,
+        template,
+        compiled_prints,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_async(
+    args: Args,
+    registry: ExtractorRegistry,
+    playlist_items: Option<PlaylistItems>,
+    urls: Vec<String>,
+    rate_limit_bytes_per_sec: Option<u64>,
+    max_filesize: Option<u64>,
+    ffmpeg_extra_args: Vec<String>,
+    default_headers: BTreeMap<String, String>,
+    sort_spec: Option<FormatSortSpec>,
+    template: OutputTemplate,
+    compiled_prints: Vec<CompiledPrintExpr>,
+) -> Result<(), String> {
     let http_config = HttpClientConfig {
         user_agent: args
             .user_agent
@@ -129,15 +217,7 @@ async fn run(args: Args) -> Result<(), String> {
         },
     };
     let http = HttpClient::new(&http_config).map_err(|e| e.to_string())?;
-
-    let ffmpeg = Ffmpeg::discover(args.ffmpeg_location.as_deref());
-    let sort_spec = args
-        .format_sort
-        .as_deref()
-        .map(FormatSortSpec::parse)
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let template = OutputTemplate::parse(&args.output).map_err(|e| e.to_string())?;
+    let ffmpeg = LazyFfmpeg::new(args.ffmpeg_location.clone());
 
     let overwrite = if args.force_overwrites {
         true
@@ -165,12 +245,16 @@ async fn run(args: Args) -> Result<(), String> {
     };
     let progress_cb = make_progress_callback(args.quiet, args.no_progress, args.progress_json);
 
-    let mut archive = args
-        .download_archive
-        .as_deref()
-        .map(DownloadArchive::load)
-        .transpose()
-        .map_err(|e| e.to_string())?;
+    let mut archive = match args.download_archive.clone() {
+        Some(path) => {
+            let loaded = tokio::task::spawn_blocking(move || DownloadArchive::load(&path))
+                .await
+                .map_err(|e| format!("failed to join archive load task: {e}"))?
+                .map_err(|e| e.to_string())?;
+            Some(loaded)
+        }
+        None => None,
+    };
 
     let cancel = CancellationToken::new();
     let cancel_signal = cancel.clone();
@@ -214,14 +298,15 @@ async fn run(args: Args) -> Result<(), String> {
                     &registry,
                     &extract_opts,
                     &args,
-                    ffmpeg.as_ref(),
+                    &ffmpeg,
                     &ffmpeg_extra_args,
                     sort_spec.as_ref(),
                     &template,
+                    &compiled_prints,
                     &http,
                     &engine,
                     progress_cb.as_ref(),
-                    archive.as_mut(),
+                    &mut archive,
                     &cancel,
                 )
                 .await;
@@ -353,14 +438,15 @@ async fn run(args: Args) -> Result<(), String> {
                             &registry,
                             &extract_opts,
                             &args,
-                            ffmpeg.as_ref(),
+                            &ffmpeg,
                             &ffmpeg_extra_args,
                             sort_spec.as_ref(),
                             &template,
+                            &compiled_prints,
                             &http,
                             &engine,
                             progress_cb.as_ref(),
-                            archive.as_mut(),
+                            &mut archive,
                             &cancel,
                         )
                         .await;
@@ -389,19 +475,18 @@ async fn run_video_with_youtube_403_fallback(
     registry: &ExtractorRegistry,
     extract_opts: &ExtractOptions,
     args: &Args,
-    ffmpeg: Option<&Ffmpeg>,
+    ffmpeg: &LazyFfmpeg,
     ffmpeg_extra_args: &[String],
     sort_spec: Option<&FormatSortSpec>,
     template: &OutputTemplate,
+    compiled_prints: &[CompiledPrintExpr],
     http: &HttpClient,
     engine: &DownloadEngine,
     progress_cb: Option<&ytdlprs_download::ProgressCallback>,
-    archive: Option<&mut DownloadArchive>,
+    archive: &mut Option<DownloadArchive>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let is_youtube = info.extractor == "youtube";
-    // Re-borrow archive safely via Option::take() or re-extraction fallback:
-    let mut archive_slot = archive;
     let first_res = process_video(
         info,
         args,
@@ -409,10 +494,11 @@ async fn run_video_with_youtube_403_fallback(
         ffmpeg_extra_args,
         sort_spec,
         template,
+        compiled_prints,
         http,
         engine,
         progress_cb,
-        archive_slot.as_deref_mut(),
+        archive,
         cancel,
     )
     .await;
@@ -444,10 +530,11 @@ async fn run_video_with_youtube_403_fallback(
                 ffmpeg_extra_args,
                 sort_spec,
                 template,
+                compiled_prints,
                 http,
                 engine,
                 progress_cb,
-                archive_slot,
+                archive,
                 cancel,
             )
             .await
@@ -460,19 +547,20 @@ async fn run_video_with_youtube_403_fallback(
 async fn process_video(
     mut info: MediaInfo,
     args: &Args,
-    ffmpeg: Option<&Ffmpeg>,
+    ffmpeg: &LazyFfmpeg,
     ffmpeg_extra_args: &[String],
     sort_spec: Option<&FormatSortSpec>,
     template: &OutputTemplate,
+    compiled_prints: &[CompiledPrintExpr],
     http: &HttpClient,
     engine: &DownloadEngine,
     progress_cb: Option<&ytdlprs_download::ProgressCallback>,
-    mut archive: Option<&mut DownloadArchive>,
+    archive: &mut Option<DownloadArchive>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     sort_formats(&mut info.formats, sort_spec);
 
-    if let Some(arch) = archive.as_deref()
+    if let Some(arch) = archive.as_ref()
         && arch.contains(&info.extractor, &info.id)
     {
         if !args.quiet {
@@ -503,7 +591,7 @@ async fn process_video(
     let use_native_mux = !args.no_pure_rust_mux;
     let selector_str = if let Some(explicit) = &args.format {
         explicit.as_str()
-    } else if ffmpeg.is_some() || use_native_mux {
+    } else if use_native_mux || ffmpeg.get().is_some() {
         "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=webm]+ba[ext=webm]/b/bv*+ba"
     } else {
         if !args.quiet
@@ -557,7 +645,7 @@ async fn process_video(
         }
 
         if skip_dl || args.get_url || args.get_title || args.get_filename {
-            print_expressions(&args.print_templates, &info, &dest_path)?;
+            print_expressions(compiled_prints, &info, &dest_path)?;
             continue;
         }
 
@@ -609,7 +697,7 @@ async fn process_video(
                         );
                     }
                 } else {
-                    let ff = ffmpeg.ok_or_else(|| {
+                    let ff = ffmpeg.get().ok_or_else(|| {
                         "merging these separate video and audio formats requires ffmpeg (install ffmpeg or pass --ffmpeg-location)".to_owned()
                     })?;
                     ff.merge_streams_with_args(
@@ -628,7 +716,9 @@ async fn process_video(
         };
 
         if let Some(remux_ext) = &args.remux_video {
-            let ff = ffmpeg.ok_or_else(|| "--remux-video requires ffmpeg".to_owned())?;
+            let ff = ffmpeg
+                .get()
+                .ok_or_else(|| "--remux-video requires ffmpeg".to_owned())?;
             let remuxed = produced_path.with_extension(remux_ext);
             if remuxed != produced_path {
                 ff.remux_with_args(&produced_path, &remuxed, ffmpeg_extra_args)
@@ -640,7 +730,9 @@ async fn process_video(
         }
 
         if args.extract_audio {
-            let ff = ffmpeg.ok_or_else(|| "-x/--extract-audio requires ffmpeg".to_owned())?;
+            let ff = ffmpeg
+                .get()
+                .ok_or_else(|| "-x/--extract-audio requires ffmpeg".to_owned())?;
             let out_ext = if args.audio_format.eq_ignore_ascii_case("best") {
                 "m4a"
             } else {
@@ -678,11 +770,19 @@ async fn process_video(
         }
 
         write_sidecars(&info, &produced_path, args, http, cancel).await?;
-        print_expressions(&args.print_templates, &info, &produced_path)?;
+        print_expressions(compiled_prints, &info, &produced_path)?;
 
-        if let Some(arch) = archive.as_deref_mut() {
-            arch.record(&info.extractor, &info.id)
-                .map_err(|e| e.to_string())?;
+        if let Some(mut arch) = archive.take() {
+            let extractor = info.extractor.clone();
+            let id = info.id.clone();
+            let (arch, res) = tokio::task::spawn_blocking(move || {
+                let res = arch.record(&extractor, &id);
+                (arch, res)
+            })
+            .await
+            .map_err(|e| format!("failed to join archive record task: {e}"))?;
+            *archive = Some(arch);
+            res.map_err(|e| e.to_string())?;
         }
     }
 
@@ -690,25 +790,24 @@ async fn process_video(
 }
 
 fn print_expressions(
-    templates: &[String],
+    templates: &[CompiledPrintExpr],
     info: &MediaInfo,
     filepath: &Path,
 ) -> Result<(), String> {
-    for raw in templates {
-        let expr = strip_print_when_prefix(raw.trim());
-        let out = if expr.eq_ignore_ascii_case("filepath") || expr.eq_ignore_ascii_case("filename")
-        {
-            filepath.display().to_string()
-        } else if expr.contains("%(filepath)s") || expr.contains("%(filename)s") {
-            let fp = filepath.display().to_string();
-            let replaced = expr
-                .replace("%(filepath)s", &fp)
-                .replace("%(filename)s", &fp);
-            let tmpl = OutputTemplate::parse(&replaced).map_err(|e| e.to_string())?;
-            tmpl.render(info, None, false, false).display().to_string()
-        } else {
-            let tmpl = OutputTemplate::parse(expr).map_err(|e| e.to_string())?;
-            tmpl.render(info, None, false, false).display().to_string()
+    for expr in templates {
+        let out = match expr {
+            CompiledPrintExpr::Filepath => filepath.display().to_string(),
+            CompiledPrintExpr::WithFilepathPlaceholder(raw) => {
+                let fp = filepath.display().to_string();
+                let replaced = raw
+                    .replace("%(filepath)s", &fp)
+                    .replace("%(filename)s", &fp);
+                let tmpl = OutputTemplate::parse(&replaced).map_err(|e| e.to_string())?;
+                tmpl.render(info, None, false, false).display().to_string()
+            }
+            CompiledPrintExpr::Template(tmpl) => {
+                tmpl.render(info, None, false, false).display().to_string()
+            }
         };
         println!("{out}");
     }
@@ -772,6 +871,8 @@ async fn write_sidecars(
             .map_err(|e| e.to_string())?;
     }
 
+    let mut download_jobs: Vec<(String, PathBuf)> = Vec::new();
+
     if args.write_thumbnail
         && let Some(thumb) = info.thumbnails.last()
     {
@@ -783,11 +884,7 @@ async fn write_sidecars(
             .filter(|e| matches!(*e, "jpg" | "jpeg" | "png" | "webp"))
             .unwrap_or("jpg");
         let thumb_path = replace_or_append_ext(media_path, ext);
-        if let Ok(bytes) = http.get_bytes(&thumb.url, &info.http_headers, cancel).await {
-            tokio::fs::write(&thumb_path, bytes)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+        download_jobs.push((thumb.url.clone(), thumb_path));
     }
 
     if args.write_subs {
@@ -800,17 +897,42 @@ async fn write_sidecars(
             .collect();
 
         for (lang, tracks) in &info.subtitles {
-            if !want_all && !wanted.iter().any(|w| w == &lang.to_ascii_lowercase()) {
+            if !want_all && !wanted.iter().any(|w| w.eq_ignore_ascii_case(lang)) {
                 continue;
             }
-            if let Some(track) = tracks.first()
-                && let Ok(bytes) = http.get_bytes(&track.url, &info.http_headers, cancel).await
-            {
+            if let Some(track) = tracks.first() {
                 let sub_path = replace_or_append_ext(media_path, &format!("{lang}.{}", track.ext));
-                tokio::fs::write(&sub_path, bytes)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                download_jobs.push((track.url.clone(), sub_path));
             }
+        }
+    }
+
+    if !download_jobs.is_empty() {
+        let sem = Arc::new(Semaphore::new(8));
+        let shared_headers = Arc::new(info.http_headers.clone());
+        let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
+
+        for (url, dest_path) in download_jobs {
+            let sem_c = Arc::clone(&sem);
+            let headers_c = Arc::clone(&shared_headers);
+            let http_c = http.clone();
+            let cancel_c = cancel.clone();
+            join_set.spawn(async move {
+                let _permit = sem_c
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| format!("sidecar semaphore closed: {e}"))?;
+                if let Ok(bytes) = http_c.get_bytes(&url, &headers_c, &cancel_c).await {
+                    tokio::fs::write(&dest_path, bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            res.map_err(|e| format!("sidecar download task failed: {e}"))??;
         }
     }
 

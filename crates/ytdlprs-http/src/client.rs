@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -191,6 +192,10 @@ impl HttpClient {
         &self.retry_policy
     }
 
+    pub fn compile_headers(extra: &BTreeMap<String, String>) -> Result<HeaderMap, HttpError> {
+        build_header_map(extra)
+    }
+
     pub async fn get_text(
         &self,
         url: &str,
@@ -199,7 +204,7 @@ impl HttpClient {
     ) -> Result<String, HttpError> {
         let headers = build_header_map(extra_headers)?;
         retry_async(&self.retry_policy, cancel, |_| async {
-            let resp = self.client.get(url).headers(headers.clone()).send().await?;
+            let resp = apply_headers(self.client.get(url), &headers).send().await?;
             let resp = ensure_success(resp, url)?;
             Ok(resp.text().await?)
         })
@@ -213,8 +218,17 @@ impl HttpClient {
         cancel: &CancellationToken,
     ) -> Result<Bytes, HttpError> {
         let headers = build_header_map(extra_headers)?;
+        self.get_bytes_with_headers(url, &headers, cancel).await
+    }
+
+    pub async fn get_bytes_with_headers(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        cancel: &CancellationToken,
+    ) -> Result<Bytes, HttpError> {
         let data = retry_async(&self.retry_policy, cancel, |_| async {
-            let resp = self.client.get(url).headers(headers.clone()).send().await?;
+            let resp = apply_headers(self.client.get(url), headers).send().await?;
             let resp = ensure_success(resp, url)?;
             Ok(resp.bytes().await?)
         })
@@ -233,16 +247,25 @@ impl HttpClient {
         extra_headers: &BTreeMap<String, String>,
         cancel: &CancellationToken,
     ) -> Result<Bytes, HttpError> {
-        let mut headers = build_header_map(extra_headers)?;
-        let range_val = HeaderValue::from_str(&format!("bytes={start}-{end}")).map_err(|e| {
-            HttpError::InvalidHeader {
-                name: "Range".into(),
-                reason: e.to_string(),
-            }
-        })?;
-        headers.insert(RANGE, range_val);
+        let headers = build_header_map(extra_headers)?;
+        self.get_range_bytes_with_headers(url, start, end, &headers, cancel)
+            .await
+    }
+
+    pub async fn get_range_bytes_with_headers(
+        &self,
+        url: &str,
+        start: u64,
+        end: u64,
+        headers: &HeaderMap,
+        cancel: &CancellationToken,
+    ) -> Result<Bytes, HttpError> {
+        let range_val = format_range_header(start, Some(end))?;
         let data = retry_async(&self.retry_policy, cancel, |_| async {
-            let resp = self.client.get(url).headers(headers.clone()).send().await?;
+            let resp = apply_headers(self.client.get(url), headers)
+                .header(RANGE, range_val.clone())
+                .send()
+                .await?;
             let resp = ensure_success(resp, url)?;
             Ok(resp.bytes().await?)
         })
@@ -261,7 +284,7 @@ impl HttpClient {
     ) -> Result<T, HttpError> {
         let headers = build_header_map(extra_headers)?;
         retry_async(&self.retry_policy, cancel, |_| async {
-            let resp = self.client.get(url).headers(headers.clone()).send().await?;
+            let resp = apply_headers(self.client.get(url), &headers).send().await?;
             let resp = ensure_success(resp, url)?;
             Ok(resp.json::<T>().await?)
         })
@@ -277,10 +300,7 @@ impl HttpClient {
     ) -> Result<T, HttpError> {
         let headers = build_header_map(extra_headers)?;
         retry_async(&self.retry_policy, cancel, |_| async {
-            let resp = self
-                .client
-                .post(url)
-                .headers(headers.clone())
+            let resp = apply_headers(self.client.post(url), &headers)
                 .json(body)
                 .send()
                 .await?;
@@ -298,10 +318,7 @@ impl HttpClient {
     ) -> Result<HeadInfo, HttpError> {
         let headers = build_header_map(extra_headers)?;
         retry_async(&self.retry_policy, cancel, |_| async {
-            let resp = self
-                .client
-                .head(url)
-                .headers(headers.clone())
+            let resp = apply_headers(self.client.head(url), &headers)
                 .send()
                 .await?;
             let resp = ensure_success(resp, url)?;
@@ -340,10 +357,12 @@ impl HttpClient {
         extra_headers: &BTreeMap<String, String>,
         cancel: &CancellationToken,
     ) -> Result<HeadInfo, HttpError> {
-        let mut headers = build_header_map(extra_headers)?;
-        headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+        let headers = build_header_map(extra_headers)?;
         let resp = retry_async(&self.retry_policy, cancel, |_| async {
-            let resp = self.client.get(url).headers(headers.clone()).send().await?;
+            let resp = apply_headers(self.client.get(url), &headers)
+                .header(RANGE, HeaderValue::from_static("bytes=0-0"))
+                .send()
+                .await?;
             ensure_success(resp, url)
         })
         .await?;
@@ -361,6 +380,9 @@ impl HttpClient {
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range_total);
+            if resp.content_length().is_some_and(|n| n <= 64) {
+                let _ = resp.bytes().await;
+            }
             return Ok(HeadInfo {
                 content_length,
                 accept_ranges: true,
@@ -391,13 +413,13 @@ impl HttpClient {
     ) -> Result<
         (
             Option<u64>,
-            impl Stream<Item = Result<Bytes, reqwest::Error>>,
+            impl Stream<Item = Result<Bytes, reqwest::Error>> + use<>,
         ),
         HttpError,
     > {
         let headers = build_header_map(extra_headers)?;
         let resp = retry_async(&self.retry_policy, cancel, |_| async {
-            let resp = self.client.get(url).headers(headers.clone()).send().await?;
+            let resp = apply_headers(self.client.get(url), &headers).send().await?;
             ensure_success(resp, url)
         })
         .await?;
@@ -416,24 +438,37 @@ impl HttpClient {
         (
             u16,
             Option<u64>,
-            impl Stream<Item = Result<Bytes, reqwest::Error>>,
+            impl Stream<Item = Result<Bytes, reqwest::Error>> + use<>,
         ),
         HttpError,
     > {
-        let mut headers = build_header_map(extra_headers)?;
-        let range_spec = match end {
-            Some(e) => format!("bytes={start}-{e}"),
-            None => format!("bytes={start}-"),
-        };
-        let range_val =
-            HeaderValue::from_str(&range_spec).map_err(|e| HttpError::InvalidHeader {
-                name: "Range".into(),
-                reason: e.to_string(),
-            })?;
-        headers.insert(RANGE, range_val);
+        let headers = build_header_map(extra_headers)?;
+        self.get_range_stream_with_headers(url, start, end, &headers, cancel)
+            .await
+    }
+
+    pub async fn get_range_stream_with_headers(
+        &self,
+        url: &str,
+        start: u64,
+        end: Option<u64>,
+        headers: &HeaderMap,
+        cancel: &CancellationToken,
+    ) -> Result<
+        (
+            u16,
+            Option<u64>,
+            impl Stream<Item = Result<Bytes, reqwest::Error>> + use<>,
+        ),
+        HttpError,
+    > {
+        let range_val = format_range_header(start, end)?;
 
         let resp = retry_async(&self.retry_policy, cancel, |_| async {
-            let resp = self.client.get(url).headers(headers.clone()).send().await?;
+            let resp = apply_headers(self.client.get(url), headers)
+                .header(RANGE, range_val.clone())
+                .send()
+                .await?;
             ensure_success(resp, url)
         })
         .await?;
@@ -471,8 +506,38 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     }
 }
 
+#[inline]
+fn apply_headers(req: reqwest::RequestBuilder, headers: &HeaderMap) -> reqwest::RequestBuilder {
+    if headers.is_empty() {
+        req
+    } else {
+        req.headers(headers.clone())
+    }
+}
+
+fn format_range_header(start: u64, end: Option<u64>) -> Result<HeaderValue, HttpError> {
+    let mut buf = [0_u8; 64];
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let write_res = match end {
+        Some(e) => write!(cursor, "bytes={start}-{e}"),
+        None => write!(cursor, "bytes={start}-"),
+    };
+    write_res.map_err(|e| HttpError::InvalidHeader {
+        name: "Range".into(),
+        reason: e.to_string(),
+    })?;
+    let len = cursor.position() as usize;
+    HeaderValue::from_bytes(&buf[..len]).map_err(|e| HttpError::InvalidHeader {
+        name: "Range".into(),
+        reason: e.to_string(),
+    })
+}
+
 fn build_header_map(extra: &BTreeMap<String, String>) -> Result<HeaderMap, HttpError> {
-    let mut map = HeaderMap::new();
+    if extra.is_empty() {
+        return Ok(HeaderMap::new());
+    }
+    let mut map = HeaderMap::with_capacity(extra.len());
     for (k, v) in extra {
         let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| HttpError::InvalidHeader {
             name: k.clone(),

@@ -17,4 +17,5 @@ pub use cookies::{
 pub use error::HttpError;
 pub use netrc::NetrcStore;
 pub use rate_limit::RateLimiter;
+pub use reqwest::header::HeaderMap;
 pub use retry::{RetryPolicy, retry_async};

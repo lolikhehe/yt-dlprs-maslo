@@ -1,18 +1,22 @@
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::SeekFrom;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::StreamExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use ytdlprs_http::HttpClient;
+use ytdlprs_http::{HeaderMap, HttpClient};
 
 use crate::engine::DownloadConfig;
 use crate::error::DownloadError;
 use crate::progress::{ProgressCallback, ProgressState};
-use crate::resume::{HttpResumeState, load_state, remove_state, save_state_atomic, state_path_for};
+use crate::resume::{
+    ChunkState, HttpResumeState, load_state_async, remove_state_async, save_state_atomic_async,
+    state_path_for,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn download_http(
@@ -109,23 +113,27 @@ async fn download_http_ranged(
     cancel: &CancellationToken,
 ) -> Result<u64, DownloadError> {
     let state_path = state_path_for(part_path);
-    let existing_state = if config.continue_dl && part_path.exists() {
-        load_state::<HttpResumeState>(&state_path).filter(|s| s.total_size == total_size)
-    } else {
-        None
-    };
+    let existing_state =
+        if config.continue_dl && tokio::fs::try_exists(part_path).await.unwrap_or(false) {
+            load_state_async::<HttpResumeState>(&state_path)
+                .await
+                .filter(|s| s.total_size == total_size)
+        } else {
+            None
+        };
 
     let state = if let Some(s) = existing_state {
         s
     } else {
-        let file = OpenOptions::new()
+        let file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(part_path)?;
-        file.set_len(total_size)?;
+            .open(part_path)
+            .await?;
+        file.set_len(total_size).await?;
         let fresh = HttpResumeState::split_range(total_size, chunk_count);
-        save_state_atomic(&state_path, &fresh)?;
+        save_state_atomic_async(&state_path, &fresh).await?;
         fresh
     };
 
@@ -141,17 +149,27 @@ async fn download_http_ranged(
     progress.set_downloaded(already_written);
     progress.emit_started(progress_cb);
 
-    let shared_state = Arc::new(Mutex::new(state));
-    let num_chunks = { shared_state.lock().expect("resume state lock").chunks.len() };
+    let chunk_bounds: Arc<[(u64, u64)]> = state.chunks.iter().map(|c| (c.start, c.end)).collect();
+    let chunk_written: Arc<[AtomicU64]> = state
+        .chunks
+        .iter()
+        .map(|c| AtomicU64::new(c.written))
+        .collect();
+    let num_chunks = chunk_bounds.len();
+
+    let compiled_headers = Arc::new(HttpClient::compile_headers(headers)?);
+    let shared_url: Arc<str> = Arc::from(url);
+    let shared_part_path: Arc<Path> = Arc::from(part_path);
 
     let mut join_set: JoinSet<Result<(), DownloadError>> = JoinSet::new();
 
     for chunk_idx in 0..num_chunks {
-        let url = url.to_owned();
-        let headers = headers.clone();
-        let part_path = part_path.to_path_buf();
+        let url = Arc::clone(&shared_url);
+        let compiled_headers = Arc::clone(&compiled_headers);
+        let part_path = Arc::clone(&shared_part_path);
         let http = http.clone();
-        let shared_state = Arc::clone(&shared_state);
+        let chunk_bounds = Arc::clone(&chunk_bounds);
+        let chunk_written = Arc::clone(&chunk_written);
         let progress = Arc::clone(&progress);
         let cb = progress_cb.cloned();
         let cancel = cancel.clone();
@@ -161,10 +179,11 @@ async fn download_http_ranged(
             download_chunk_with_retries(
                 chunk_idx,
                 &url,
-                &headers,
+                &compiled_headers,
                 &part_path,
                 &http,
-                &shared_state,
+                &chunk_bounds,
+                &chunk_written,
                 &progress,
                 cb.as_ref(),
                 &cancel,
@@ -179,14 +198,16 @@ async fn download_http_ranged(
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 join_set.abort_all();
-                let snapshot = shared_state.lock().expect("resume state lock").clone();
-                let _ = save_state_atomic(&state_path, &snapshot);
+                while join_set.join_next().await.is_some() {}
+                let snapshot = snapshot_resume_state(total_size, &chunk_bounds, &chunk_written);
+                let _ = save_state_atomic_async(&state_path, &snapshot).await;
                 return Err(e);
             }
             Err(join_err) => {
                 join_set.abort_all();
-                let snapshot = shared_state.lock().expect("resume state lock").clone();
-                let _ = save_state_atomic(&state_path, &snapshot);
+                while join_set.join_next().await.is_some() {}
+                let snapshot = snapshot_resume_state(total_size, &chunk_bounds, &chunk_written);
+                let _ = save_state_atomic_async(&state_path, &snapshot).await;
                 return Err(DownloadError::Failed(format!(
                     "chunk worker panicked: {join_err}"
                 )));
@@ -194,32 +215,47 @@ async fn download_http_ranged(
         }
     }
 
-    finalize_part_file(part_path, dest_path, config.overwrite)?;
-    remove_state(&state_path);
+    finalize_part_file_async(part_path, dest_path, config.overwrite).await?;
+    remove_state_async(&state_path).await;
     progress.emit_finished(progress_cb);
     Ok(total_size)
+}
+
+fn snapshot_resume_state(
+    total_size: u64,
+    bounds: &[(u64, u64)],
+    written: &[AtomicU64],
+) -> HttpResumeState {
+    let chunks = bounds
+        .iter()
+        .zip(written.iter())
+        .map(|(&(start, end), w)| ChunkState {
+            start,
+            end,
+            written: w.load(Ordering::Relaxed),
+        })
+        .collect();
+    HttpResumeState { total_size, chunks }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn download_chunk_with_retries(
     chunk_idx: usize,
     url: &str,
-    headers: &BTreeMap<String, String>,
+    headers: &HeaderMap,
     part_path: &Path,
     http: &HttpClient,
-    shared_state: &Arc<Mutex<HttpResumeState>>,
+    chunk_bounds: &[(u64, u64)],
+    chunk_written: &[AtomicU64],
     progress: &Arc<ProgressState>,
     progress_cb: Option<&ProgressCallback>,
     cancel: &CancellationToken,
     max_retries: u32,
 ) -> Result<(), DownloadError> {
+    let (start, end) = chunk_bounds[chunk_idx];
     let mut attempts = 0_u32;
     loop {
-        let (start, end, written) = {
-            let guard = shared_state.lock().expect("resume state lock");
-            let c = &guard.chunks[chunk_idx];
-            (c.start, c.end, c.written)
-        };
+        let written = chunk_written[chunk_idx].load(Ordering::Relaxed);
         if start + written > end {
             return Ok(());
         }
@@ -233,7 +269,7 @@ async fn download_chunk_with_retries(
             end,
             http,
             chunk_idx,
-            shared_state,
+            &chunk_written[chunk_idx],
             progress,
             progress_cb,
             cancel,
@@ -260,27 +296,30 @@ const MAX_SINGLE_RANGE_BYTES: u64 = 10 * 1024 * 1024;
 #[allow(clippy::too_many_arguments)]
 async fn stream_range_to_file(
     url: &str,
-    headers: &BTreeMap<String, String>,
+    headers: &HeaderMap,
     part_path: &Path,
     start_offset: u64,
     end: u64,
     http: &HttpClient,
     chunk_idx: usize,
-    shared_state: &Arc<Mutex<HttpResumeState>>,
+    chunk_written: &AtomicU64,
     progress: &Arc<ProgressState>,
     progress_cb: Option<&ProgressCallback>,
     cancel: &CancellationToken,
 ) -> Result<(), DownloadError> {
-    let file = OpenOptions::new().write(true).open(part_path)?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    writer.seek(SeekFrom::Start(start_offset))?;
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(part_path)
+        .await?;
+    let mut writer = BufWriter::with_capacity(512 * 1024, file);
+    writer.seek(SeekFrom::Start(start_offset)).await?;
 
     let mut cursor = start_offset;
     while cursor <= end {
         let slice_end = end.min(cursor.saturating_add(MAX_SINGLE_RANGE_BYTES - 1));
         let expected_remaining = (slice_end - cursor) + 1;
         let (status, _len, mut stream) = http
-            .get_range_stream(url, cursor, Some(slice_end), headers, cancel)
+            .get_range_stream_with_headers(url, cursor, Some(slice_end), headers, cancel)
             .await?;
 
         if status != 206 && cursor > 0 {
@@ -291,10 +330,19 @@ async fn stream_range_to_file(
 
         let mut written_this_slice = 0_u64;
         while let Some(item) = tokio::select! {
-            () = cancel.cancelled() => return Err(DownloadError::Cancelled),
+            () = cancel.cancelled() => {
+                let _ = writer.flush().await;
+                return Err(DownloadError::Cancelled);
+            }
             next = stream.next() => next,
         } {
-            let chunk = item.map_err(ytdlprs_http::HttpError::Transport)?;
+            let chunk = match item {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = writer.flush().await;
+                    return Err(ytdlprs_http::HttpError::Transport(e).into());
+                }
+            };
             let take_len = ((expected_remaining - written_this_slice) as usize).min(chunk.len());
             if take_len == 0 {
                 break;
@@ -302,12 +350,9 @@ async fn stream_range_to_file(
             if let Some(rl) = http.rate_limiter() {
                 rl.acquire(take_len).await;
             }
-            writer.write_all(&chunk[..take_len])?;
+            writer.write_all(&chunk[..take_len]).await?;
             written_this_slice += take_len as u64;
-            {
-                let mut guard = shared_state.lock().expect("resume state lock");
-                guard.chunks[chunk_idx].written += take_len as u64;
-            }
+            chunk_written.fetch_add(take_len as u64, Ordering::Relaxed);
             progress.add_bytes(take_len as u64, progress_cb);
             if written_this_slice >= expected_remaining {
                 break;
@@ -315,7 +360,7 @@ async fn stream_range_to_file(
         }
 
         if written_this_slice < expected_remaining {
-            writer.flush()?;
+            writer.flush().await?;
             return Err(DownloadError::Failed(format!(
                 "truncated chunk {chunk_idx}: wrote {written_this_slice} of {expected_remaining}"
             )));
@@ -323,7 +368,7 @@ async fn stream_range_to_file(
         cursor = slice_end + 1;
     }
 
-    writer.flush()?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -340,8 +385,11 @@ async fn download_http_single(
     progress_cb: Option<&ProgressCallback>,
     cancel: &CancellationToken,
 ) -> Result<u64, DownloadError> {
-    let existing_len = if config.continue_dl && accept_ranges && part_path.exists() {
-        std::fs::metadata(part_path).map_or(0, |m| m.len())
+    let existing_len = if config.continue_dl
+        && accept_ranges
+        && tokio::fs::try_exists(part_path).await.unwrap_or(false)
+    {
+        tokio::fs::metadata(part_path).await.map_or(0, |m| m.len())
     } else {
         0
     };
@@ -350,7 +398,7 @@ async fn download_http_single(
         && existing_len >= total
         && existing_len > 0
     {
-        finalize_part_file(part_path, dest_path, config.overwrite)?;
+        finalize_part_file_async(part_path, dest_path, config.overwrite).await?;
         return Ok(total);
     }
 
@@ -365,7 +413,7 @@ async fn download_http_single(
     progress.set_downloaded(existing_len);
     progress.emit_started(progress_cb);
 
-    let mut writer: BufWriter<File>;
+    let mut writer: BufWriter<tokio::fs::File>;
     let mut written_total = existing_len;
 
     if existing_len > 0 {
@@ -373,17 +421,21 @@ async fn download_http_single(
             .get_range_stream(url, existing_len, None, headers, cancel)
             .await?;
         let file = if status == 206 {
-            OpenOptions::new().append(true).open(part_path)?
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(part_path)
+                .await?
         } else {
             written_total = 0;
             progress.set_downloaded(0);
-            OpenOptions::new()
+            tokio::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(part_path)?
+                .open(part_path)
+                .await?
         };
-        writer = BufWriter::with_capacity(256 * 1024, file);
+        writer = BufWriter::with_capacity(512 * 1024, file);
 
         while let Some(item) = tokio::select! {
             () = cancel.cancelled() => return Err(DownloadError::Cancelled),
@@ -394,7 +446,7 @@ async fn download_http_single(
                 && written_total + chunk.len() as u64 > limit
             {
                 drop(writer);
-                let _ = std::fs::remove_file(part_path);
+                let _ = tokio::fs::remove_file(part_path).await;
                 return Err(DownloadError::FileTooLarge {
                     limit,
                     actual: written_total + chunk.len() as u64,
@@ -403,7 +455,7 @@ async fn download_http_single(
             if let Some(rl) = http.rate_limiter() {
                 rl.acquire(chunk.len()).await;
             }
-            writer.write_all(&chunk)?;
+            writer.write_all(&chunk).await?;
             written_total += chunk.len() as u64;
             progress.add_bytes(chunk.len() as u64, progress_cb);
         }
@@ -415,12 +467,13 @@ async fn download_http_single(
         {
             return Err(DownloadError::FileTooLarge { limit, actual });
         }
-        let file = OpenOptions::new()
+        let file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(part_path)?;
-        writer = BufWriter::with_capacity(256 * 1024, file);
+            .open(part_path)
+            .await?;
+        writer = BufWriter::with_capacity(512 * 1024, file);
 
         while let Some(item) = tokio::select! {
             () = cancel.cancelled() => return Err(DownloadError::Cancelled),
@@ -431,7 +484,7 @@ async fn download_http_single(
                 && written_total + chunk.len() as u64 > limit
             {
                 drop(writer);
-                let _ = std::fs::remove_file(part_path);
+                let _ = tokio::fs::remove_file(part_path).await;
                 return Err(DownloadError::FileTooLarge {
                     limit,
                     actual: written_total + chunk.len() as u64,
@@ -440,20 +493,20 @@ async fn download_http_single(
             if let Some(rl) = http.rate_limiter() {
                 rl.acquire(chunk.len()).await;
             }
-            writer.write_all(&chunk)?;
+            writer.write_all(&chunk).await?;
             written_total += chunk.len() as u64;
             progress.add_bytes(chunk.len() as u64, progress_cb);
         }
     }
 
-    writer.flush()?;
+    writer.flush().await?;
     drop(writer);
-    finalize_part_file(part_path, dest_path, config.overwrite)?;
+    finalize_part_file_async(part_path, dest_path, config.overwrite).await?;
     progress.emit_finished(progress_cb);
     Ok(written_total)
 }
 
-pub(crate) fn finalize_part_file(
+pub(crate) async fn finalize_part_file_async(
     part_path: &Path,
     dest_path: &Path,
     overwrite: bool,
@@ -461,15 +514,15 @@ pub(crate) fn finalize_part_file(
     if part_path == dest_path {
         return Ok(());
     }
-    if dest_path.exists() {
+    if tokio::fs::try_exists(dest_path).await.unwrap_or(false) {
         if overwrite {
-            std::fs::remove_file(dest_path)?;
+            tokio::fs::remove_file(dest_path).await?;
         } else {
             return Err(DownloadError::AlreadyExists(
                 dest_path.display().to_string(),
             ));
         }
     }
-    std::fs::rename(part_path, dest_path)?;
+    tokio::fs::rename(part_path, dest_path).await?;
     Ok(())
 }

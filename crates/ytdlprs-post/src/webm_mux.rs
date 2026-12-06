@@ -39,19 +39,56 @@ struct ParsedWebmMeta {
     cluster_offsets: Vec<u64>,
 }
 
+struct PosReader<R> {
+    inner: R,
+    pos: u64,
+}
+
+impl<R: Read + Seek> PosReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, pos: 0 }
+    }
+
+    #[inline]
+    fn position(&self) -> u64 {
+        self.pos
+    }
+
+    #[inline]
+    fn seek_to(&mut self, target: u64) -> std::io::Result<()> {
+        if self.pos != target {
+            self.inner.seek(SeekFrom::Start(target))?;
+            self.pos = target;
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for PosReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MuxBlock {
     abs_ts_ms: i64,
     is_block_group: bool,
     track_num: u8,
-    /// Raw block payload starting AFTER `[track_vint][i16 rel_ts]`
-    frame_and_flags: Vec<u8>,
+    /// Backing buffer containing the block payload at `payload_start..payload_end`
+    /// (starting AFTER `[track_vint][i16 rel_ts]`).
+    raw: Vec<u8>,
+    payload_start: usize,
+    payload_end: usize,
     /// Extra child elements inside `BlockGroup` (such as `BlockDuration` / `ReferenceBlock`)
     block_group_extras: Vec<u8>,
 }
 
 struct ClusterBlockStream {
-    reader: BufReader<File>,
+    reader: PosReader<BufReader<File>>,
+    file_len: u64,
     timescale_ns: u64,
     cluster_offsets: Vec<u64>,
     cluster_idx: usize,
@@ -69,9 +106,12 @@ impl ClusterBlockStream {
         cluster_offsets: Vec<u64>,
         target_track: u8,
     ) -> Result<Self, PostError> {
-        let reader = BufReader::with_capacity(64 * 1024, File::open(path)?);
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let reader = PosReader::new(BufReader::with_capacity(1024 * 1024, file));
         let mut s = Self {
             reader,
+            file_len,
             timescale_ns,
             cluster_offsets,
             cluster_idx: 0,
@@ -106,23 +146,21 @@ impl ClusterBlockStream {
                 }
                 let off = self.cluster_offsets[self.cluster_idx];
                 self.cluster_idx += 1;
-                self.reader.seek(SeekFrom::Start(off))?;
+                self.reader.seek_to(off)?;
                 let elem = read_ebml_header(&mut self.reader, None)?;
                 if elem.id != ID_CLUSTER {
                     continue;
                 }
-                let file_len = self.reader.get_ref().metadata()?.len();
                 self.cur_cluster_end = elem
                     .data_len
-                    .map_or(file_len, |l| elem.data_offset.saturating_add(l))
-                    .min(file_len);
+                    .map_or(self.file_len, |l| elem.data_offset.saturating_add(l))
+                    .min(self.file_len);
                 self.cur_cluster_ts_ms = 0;
-                self.reader.seek(SeekFrom::Start(elem.data_offset))?;
+                self.reader.seek_to(elem.data_offset)?;
                 self.in_cluster = true;
             }
 
-            let pos = self.reader.stream_position()?;
-            if pos >= self.cur_cluster_end {
+            if self.reader.position() >= self.cur_cluster_end {
                 self.in_cluster = false;
                 continue;
             }
@@ -150,11 +188,14 @@ impl ClusterBlockStream {
                     let buf = read_exact_vec(&mut self.reader, data_len as usize)?;
                     if let Some((rel_ts, rest_offset)) = parse_block_prefix(&buf) {
                         let rel_ms = scale_rel_ts(rel_ts, self.timescale_ns);
+                        let payload_end = buf.len();
                         self.peeked = Some(MuxBlock {
                             abs_ts_ms: self.cur_cluster_ts_ms.saturating_add(rel_ms),
                             is_block_group: false,
                             track_num: self.target_track,
-                            frame_and_flags: buf[rest_offset..].to_vec(),
+                            raw: buf,
+                            payload_start: rest_offset,
+                            payload_end,
                             block_group_extras: Vec::new(),
                         });
                         return Ok(());
@@ -163,7 +204,7 @@ impl ClusterBlockStream {
                 ID_BLOCK_GROUP => {
                     let buf = read_exact_vec(&mut self.reader, data_len as usize)?;
                     if let Some(blk) = parse_block_group(
-                        &buf,
+                        buf,
                         self.cur_cluster_ts_ms,
                         self.timescale_ns,
                         self.target_track,
@@ -173,7 +214,7 @@ impl ClusterBlockStream {
                     }
                 }
                 _ => {
-                    self.reader.seek(SeekFrom::Start(next_pos))?;
+                    self.reader.seek_to(next_pos)?;
                 }
             }
         }
@@ -212,11 +253,12 @@ pub fn mux_webm_tracks(
     write_ebml_element(&mut tracks_payload, ID_TRACK_ENTRY, &v_track_rewritten);
     write_ebml_element(&mut tracks_payload, ID_TRACK_ENTRY, &a_track_rewritten);
 
-    let mut out = BufWriter::with_capacity(64 * 1024, File::create(output_path)?);
+    let mut out = BufWriter::with_capacity(1024 * 1024, File::create(output_path)?);
     write_ebml_element(&mut out, ID_EBML, &v_meta.ebml_header);
 
     // Write Segment header with 8-byte unknown-or-patched size; patch exact Segment size at end
-    out.write_all(&encode_id(ID_SEGMENT))?;
+    let (seg_id, seg_id_len) = encode_id(ID_SEGMENT);
+    out.write_all(&seg_id[..seg_id_len])?;
     let seg_size_pos = out.stream_position()?;
     out.write_all(&encode_size_8byte(0))?;
     let seg_data_start = out.stream_position()?;
@@ -292,39 +334,57 @@ fn flush_cluster<W: Write>(
     blocks_buf: &[u8],
 ) -> Result<(), PostError> {
     let ts_u64 = u64::try_from(cluster_ts_ms.max(0)).unwrap_or(0);
-    let ts_bytes = encode_uint_minimal(ts_u64);
-    let ts_elem_len = encode_id(ID_TIMESTAMP).len()
-        + encode_vint_size(ts_bytes.len() as u64).len()
-        + ts_bytes.len();
+    let (ts_bytes, ts_len) = encode_uint_minimal(ts_u64);
+    let (_, ts_id_len) = encode_id(ID_TIMESTAMP);
+    let (_, ts_sz_len) = encode_vint_size(ts_len as u64);
+    let ts_elem_len = ts_id_len + ts_sz_len + ts_len;
     let total_cluster_payload = (ts_elem_len + blocks_buf.len()) as u64;
 
-    w.write_all(&encode_id(ID_CLUSTER))?;
-    w.write_all(&encode_vint_size(total_cluster_payload))?;
-    write_ebml_element(w, ID_TIMESTAMP, &ts_bytes);
+    let (cl_id, cl_id_len) = encode_id(ID_CLUSTER);
+    let (cl_sz, cl_sz_len) = encode_vint_size(total_cluster_payload);
+    w.write_all(&cl_id[..cl_id_len])?;
+    w.write_all(&cl_sz[..cl_sz_len])?;
+    write_ebml_element(w, ID_TIMESTAMP, &ts_bytes[..ts_len]);
     w.write_all(blocks_buf)?;
     Ok(())
 }
 
 fn encode_mux_block(dst: &mut Vec<u8>, blk: &MuxBlock, rel_ts: i16) {
-    let mut raw_blk = Vec::with_capacity(3 + blk.frame_and_flags.len());
-    raw_blk.push(0x80 | (blk.track_num & 0x7F));
-    raw_blk.extend_from_slice(&rel_ts.to_be_bytes());
-    raw_blk.extend_from_slice(&blk.frame_and_flags);
+    let payload = &blk.raw[blk.payload_start..blk.payload_end];
+    let raw_blk_len = 3 + payload.len();
 
     if blk.is_block_group {
-        let mut grp = Vec::with_capacity(16 + raw_blk.len() + blk.block_group_extras.len());
-        write_ebml_element(&mut grp, ID_BLOCK, &raw_blk);
-        grp.extend_from_slice(&blk.block_group_extras);
-        write_ebml_element(dst, ID_BLOCK_GROUP, &grp);
+        let (blk_id, blk_id_len) = encode_id(ID_BLOCK);
+        let (blk_sz, blk_sz_len) = encode_vint_size(raw_blk_len as u64);
+        let grp_len = blk_id_len + blk_sz_len + raw_blk_len + blk.block_group_extras.len();
+
+        let (grp_id, grp_id_len) = encode_id(ID_BLOCK_GROUP);
+        let (grp_sz, grp_sz_len) = encode_vint_size(grp_len as u64);
+        dst.reserve(grp_id_len + grp_sz_len + grp_len);
+        dst.extend_from_slice(&grp_id[..grp_id_len]);
+        dst.extend_from_slice(&grp_sz[..grp_sz_len]);
+        dst.extend_from_slice(&blk_id[..blk_id_len]);
+        dst.extend_from_slice(&blk_sz[..blk_sz_len]);
+        dst.push(0x80 | (blk.track_num & 0x7F));
+        dst.extend_from_slice(&rel_ts.to_be_bytes());
+        dst.extend_from_slice(payload);
+        dst.extend_from_slice(&blk.block_group_extras);
     } else {
-        write_ebml_element(dst, ID_SIMPLE_BLOCK, &raw_blk);
+        let (sb_id, sb_id_len) = encode_id(ID_SIMPLE_BLOCK);
+        let (sb_sz, sb_sz_len) = encode_vint_size(raw_blk_len as u64);
+        dst.reserve(sb_id_len + sb_sz_len + raw_blk_len);
+        dst.extend_from_slice(&sb_id[..sb_id_len]);
+        dst.extend_from_slice(&sb_sz[..sb_sz_len]);
+        dst.push(0x80 | (blk.track_num & 0x7F));
+        dst.extend_from_slice(&rel_ts.to_be_bytes());
+        dst.extend_from_slice(payload);
     }
 }
 
 fn parse_webm_meta(path: &Path) -> Result<ParsedWebmMeta, PostError> {
-    let mut f = BufReader::new(File::open(path)?);
-    let file_len = f.seek(SeekFrom::End(0))?;
-    f.seek(SeekFrom::Start(0))?;
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut f = PosReader::new(BufReader::with_capacity(256 * 1024, file));
 
     let ebml_hdr = read_ebml_header(&mut f, Some(file_len))?;
     if ebml_hdr.id != ID_EBML {
@@ -340,8 +400,7 @@ fn parse_webm_meta(path: &Path) -> Result<ParsedWebmMeta, PostError> {
 
     // Locate Segment
     let seg_hdr = loop {
-        let pos = f.stream_position()?;
-        if pos >= file_len {
+        if f.position() >= file_len {
             return Err(PostError::InvalidContainer("WebM missing Segment".into()));
         }
         let elem = read_ebml_header(&mut f, Some(file_len))?;
@@ -349,7 +408,7 @@ fn parse_webm_meta(path: &Path) -> Result<ParsedWebmMeta, PostError> {
             break elem;
         }
         if let Some(len) = elem.data_len {
-            f.seek(SeekFrom::Start(elem.data_offset.saturating_add(len)))?;
+            f.seek_to(elem.data_offset.saturating_add(len))?;
         } else {
             return Err(PostError::InvalidContainer("WebM missing Segment".into()));
         }
@@ -359,15 +418,15 @@ fn parse_webm_meta(path: &Path) -> Result<ParsedWebmMeta, PostError> {
         .data_len
         .map_or(file_len, |l| seg_hdr.data_offset.saturating_add(l))
         .min(file_len);
-    f.seek(SeekFrom::Start(seg_hdr.data_offset))?;
+    f.seek_to(seg_hdr.data_offset)?;
 
     let mut timescale_ns = TARGET_TIMESCALE_NS;
     let mut duration_raw: Option<f64> = None;
     let mut track_entries = Vec::new();
     let mut cluster_offsets = Vec::new();
 
-    while f.stream_position()? < seg_end {
-        let elem_offset = f.stream_position()?;
+    while f.position() < seg_end {
+        let elem_offset = f.position();
         let elem = read_ebml_header(&mut f, Some(seg_end))?;
         let elem_end = elem
             .data_len
@@ -393,10 +452,10 @@ fn parse_webm_meta(path: &Path) -> Result<ParsedWebmMeta, PostError> {
             }
             ID_CLUSTER => {
                 cluster_offsets.push(elem_offset);
-                f.seek(SeekFrom::Start(elem_end))?;
+                f.seek_to(elem_end)?;
             }
             _ => {
-                f.seek(SeekFrom::Start(elem_end))?;
+                f.seek_to(elem_end)?;
             }
         }
     }
@@ -524,13 +583,13 @@ fn rewrite_track_entry_number(entry: &[u8], new_num: u8) -> Result<Vec<u8>, Post
 }
 
 fn parse_block_group(
-    buf: &[u8],
+    buf: Vec<u8>,
     cluster_ts_ms: i64,
     timescale_ns: u64,
     target_track: u8,
 ) -> Result<Option<MuxBlock>, PostError> {
     let mut pos = 0_usize;
-    let mut block_bytes: Option<&[u8]> = None;
+    let mut block_span: Option<(usize, usize)> = None;
     let mut extras = Vec::new();
     while pos < buf.len() {
         let (id, id_len) = decode_id_slice(&buf[pos..])?;
@@ -546,17 +605,17 @@ fn parse_block_group(
             ));
         }
         if id == ID_BLOCK {
-            block_bytes = Some(&buf[start..end]);
+            block_span = Some((start, end));
         } else {
             extras.extend_from_slice(&buf[pos..end]);
         }
         pos = end;
     }
 
-    let Some(blk) = block_bytes else {
+    let Some((blk_start, blk_end)) = block_span else {
         return Ok(None);
     };
-    let Some((raw_rel_ts, rest_offset)) = parse_block_prefix(blk) else {
+    let Some((raw_rel_ts, rest_offset)) = parse_block_prefix(&buf[blk_start..blk_end]) else {
         return Ok(None);
     };
     let scaled_ms = scale_rel_ts(raw_rel_ts, timescale_ns);
@@ -564,7 +623,9 @@ fn parse_block_group(
         abs_ts_ms: cluster_ts_ms.saturating_add(scaled_ms),
         is_block_group: true,
         track_num: target_track,
-        frame_and_flags: blk[rest_offset..].to_vec(),
+        raw: buf,
+        payload_start: blk_start + rest_offset,
+        payload_end: blk_end,
         block_group_extras: extras,
     }))
 }
@@ -585,11 +646,8 @@ fn scale_rel_ts(rel_ts: i16, timescale_ns: u64) -> i64 {
 
 fn build_info_payload(duration_ms: Option<f64>) -> Vec<u8> {
     let mut info = Vec::new();
-    write_ebml_element(
-        &mut info,
-        ID_TIMESCALE,
-        &encode_uint_minimal(TARGET_TIMESCALE_NS),
-    );
+    let (ts_bytes, ts_len) = encode_uint_minimal(TARGET_TIMESCALE_NS);
+    write_ebml_element(&mut info, ID_TIMESCALE, &ts_bytes[..ts_len]);
     if let Some(dur) = duration_ms {
         write_ebml_element(&mut info, ID_DURATION, &dur.to_be_bytes());
     }
@@ -599,10 +657,10 @@ fn build_info_payload(duration_ms: Option<f64>) -> Vec<u8> {
 }
 
 fn read_ebml_header<R: Read + Seek>(
-    reader: &mut R,
+    reader: &mut PosReader<R>,
     limit: Option<u64>,
 ) -> Result<EbmlElement, PostError> {
-    let start = reader.stream_position()?;
+    let start = reader.position();
     let (id, id_len) = read_vint_id(reader)?;
     let (data_len, sz_len) = read_vint_size(reader)?;
     let data_offset = start + id_len as u64 + sz_len as u64;
@@ -734,18 +792,23 @@ fn read_exact_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<u8>, PostError> 
 }
 
 fn write_ebml_element<W: Write>(w: &mut W, id: u32, payload: &[u8]) {
-    let _ = w.write_all(&encode_id(id));
-    let _ = w.write_all(&encode_vint_size(payload.len() as u64));
+    let (id_bytes, id_len) = encode_id(id);
+    let (sz_bytes, sz_len) = encode_vint_size(payload.len() as u64);
+    let _ = w.write_all(&id_bytes[..id_len]);
+    let _ = w.write_all(&sz_bytes[..sz_len]);
     let _ = w.write_all(payload);
 }
 
-fn encode_id(id: u32) -> Vec<u8> {
+fn encode_id(id: u32) -> ([u8; 4], usize) {
     let bytes = id.to_be_bytes();
     let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(3);
-    bytes[first_nz..].to_vec()
+    let len = 4 - first_nz;
+    let mut out = [0_u8; 4];
+    out[..len].copy_from_slice(&bytes[first_nz..]);
+    (out, len)
 }
 
-fn encode_vint_size(val: u64) -> Vec<u8> {
+fn encode_vint_size(val: u64) -> ([u8; 8], usize) {
     for width in 1_usize..=8 {
         let data_bits = width * 7;
         let max_val = if data_bits >= 64 {
@@ -754,17 +817,17 @@ fn encode_vint_size(val: u64) -> Vec<u8> {
             (1_u64 << data_bits) - 2
         };
         if val <= max_val {
-            let mut out = vec![0_u8; width];
+            let mut out = [0_u8; 8];
             let mut rem = val;
             for i in (0..width).rev() {
                 out[i] = (rem & 0xFF) as u8;
                 rem >>= 8;
             }
             out[0] |= 1_u8 << (8 - width);
-            return out;
+            return (out, width);
         }
     }
-    encode_size_8byte(val).to_vec()
+    (encode_size_8byte(val), 8)
 }
 
 fn encode_size_8byte(val: u64) -> [u8; 8] {
@@ -773,13 +836,16 @@ fn encode_size_8byte(val: u64) -> [u8; 8] {
     bytes
 }
 
-fn encode_uint_minimal(val: u64) -> Vec<u8> {
+fn encode_uint_minimal(val: u64) -> ([u8; 8], usize) {
     if val == 0 {
-        return vec![0];
+        return ([0; 8], 1);
     }
     let bytes = val.to_be_bytes();
     let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
-    bytes[first_nz..].to_vec()
+    let len = 8 - first_nz;
+    let mut out = [0_u8; 8];
+    out[..len].copy_from_slice(&bytes[first_nz..]);
+    (out, len)
 }
 
 #[cfg(test)]
@@ -797,7 +863,8 @@ mod tests {
         let mut ebml = Vec::new();
         ebml.extend_from_slice(&mk_elem(0x4282, b"webm"));
 
-        let info = mk_elem(ID_TIMESCALE, &encode_uint_minimal(1_000_000));
+        let (ts_bytes, ts_len) = encode_uint_minimal(1_000_000);
+        let info = mk_elem(ID_TIMESCALE, &ts_bytes[..ts_len]);
 
         let mut track_entry = Vec::new();
         track_entry.extend_from_slice(&mk_elem(ID_TRACK_NUMBER, &[1]));
@@ -849,13 +916,13 @@ mod tests {
 
         let mut seen = Vec::new();
         // Inspect raw blocks directly from output Cluster to verify exact interleaved track numbers
-        let mut f = BufReader::new(File::open(&out_path).unwrap());
+        let mut f = PosReader::new(BufReader::new(File::open(&out_path).unwrap()));
         let off = stream.cluster_offsets[0];
-        f.seek(SeekFrom::Start(off)).unwrap();
+        f.seek_to(off).unwrap();
         let cluster_hdr = read_ebml_header(&mut f, None).unwrap();
         let cluster_end = cluster_hdr.data_offset + cluster_hdr.data_len.unwrap();
-        f.seek(SeekFrom::Start(cluster_hdr.data_offset)).unwrap();
-        while f.stream_position().unwrap() < cluster_end {
+        f.seek_to(cluster_hdr.data_offset).unwrap();
+        while f.position() < cluster_end {
             let elem = read_ebml_header(&mut f, Some(cluster_end)).unwrap();
             let buf = read_exact_vec(&mut f, elem.data_len.unwrap() as usize).unwrap();
             if elem.id == ID_SIMPLE_BLOCK {

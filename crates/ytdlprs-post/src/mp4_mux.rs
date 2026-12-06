@@ -89,6 +89,44 @@ impl Mp4Node {
     }
 }
 
+struct PosReader<R> {
+    inner: R,
+    pos: u64,
+}
+
+impl<R: Read + Seek> PosReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, pos: 0 }
+    }
+
+    #[inline]
+    fn seek_to(&mut self, target: u64) -> std::io::Result<()> {
+        if self.pos != target {
+            self.inner.seek(SeekFrom::Start(target))?;
+            self.pos = target;
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for PosReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+fn container_encoded_len(children: &[&Mp4Node]) -> u64 {
+    let payload_len: u64 = children.iter().map(|c| c.encoded_len()).sum();
+    let total = 8_u64.saturating_add(payload_len);
+    if total > u64::from(u32::MAX) {
+        16_u64.saturating_add(payload_len)
+    } else {
+        total
+    }
+}
+
 /// Losslessly mux a video-only MP4 and an audio-only MP4/M4A into a single MP4 file
 /// in pure Rust.
 ///
@@ -100,11 +138,13 @@ pub fn mux_mp4_tracks(
     audio_path: &Path,
     output_path: &Path,
 ) -> Result<(), PostError> {
-    let mut v_file = BufReader::new(File::open(video_path)?);
-    let mut a_file = BufReader::new(File::open(audio_path)?);
+    let v_raw = File::open(video_path)?;
+    let a_raw = File::open(audio_path)?;
+    let v_len = v_raw.metadata()?.len();
+    let a_len = a_raw.metadata()?.len();
 
-    let v_len = v_file.seek(SeekFrom::End(0))?;
-    let a_len = a_file.seek(SeekFrom::End(0))?;
+    let mut v_file = PosReader::new(BufReader::with_capacity(1024 * 1024, v_raw));
+    let mut a_file = PosReader::new(BufReader::with_capacity(1024 * 1024, a_raw));
 
     let v_boxes = scan_top_level_boxes(&mut v_file, v_len)?;
     let a_boxes = scan_top_level_boxes(&mut a_file, a_len)?;
@@ -114,11 +154,14 @@ pub fn mux_mp4_tracks(
     let a_moov_hdr = find_box(&a_boxes, *b"moov")
         .ok_or_else(|| PostError::InvalidContainer("audio MP4 missing 'moov' box".into()))?;
 
-    let v_moov_bytes = read_box_payload(&mut v_file, v_moov_hdr)?;
-    let a_moov_bytes = read_box_payload(&mut a_file, a_moov_hdr)?;
-
-    let v_moov = parse_container_tree(*b"moov", &v_moov_bytes)?;
-    let a_moov = parse_container_tree(*b"moov", &a_moov_bytes)?;
+    let v_moov = {
+        let v_moov_bytes = read_box_payload(&mut v_file, v_moov_hdr)?;
+        parse_container_tree(*b"moov", &v_moov_bytes)?
+    };
+    let a_moov = {
+        let a_moov_bytes = read_box_payload(&mut a_file, a_moov_hdr)?;
+        parse_container_tree(*b"moov", &a_moov_bytes)?
+    };
 
     let v_is_frag = v_boxes.iter().any(|b| &b.kind == b"moof") || has_child_box(&v_moov, *b"mvex");
     let a_is_frag = a_boxes.iter().any(|b| &b.kind == b"moof") || has_child_box(&a_moov, *b"mvex");
@@ -191,13 +234,10 @@ pub fn mux_mp4_tracks(
     };
 
     // Pass 1: determine whether output offsets exceed 32-bit `stco` range and normalize chunk tables
-    let tentative_moov = Mp4Node::Container {
-        kind: *b"moov",
-        children: vec![mvhd_node.clone(), video_trak.clone(), audio_trak.clone()],
-    };
+    let tentative_moov_len = container_encoded_len(&[&mvhd_node, &video_trak, &audio_trak]);
     let est_total_bytes = ftyp_node
         .encoded_len()
-        .saturating_add(tentative_moov.encoded_len())
+        .saturating_add(tentative_moov_len)
         .saturating_add(mdat_header_len)
         .saturating_add(total_mdat_payload);
 
@@ -207,12 +247,8 @@ pub fn mux_mp4_tracks(
     }
 
     // Recompute exact `moov` size now that chunk table widths (stco vs co64) are locked
-    let prelim_moov = Mp4Node::Container {
-        kind: *b"moov",
-        children: vec![mvhd_node.clone(), video_trak.clone(), audio_trak.clone()],
-    };
     let ftyp_len = ftyp_node.encoded_len();
-    let moov_len = prelim_moov.encoded_len();
+    let moov_len = container_encoded_len(&[&mvhd_node, &video_trak, &audio_trak]);
     let mdat_data_start = ftyp_len
         .saturating_add(moov_len)
         .saturating_add(mdat_header_len);
@@ -238,7 +274,7 @@ pub fn mux_mp4_tracks(
     debug_assert_eq!(final_moov.encoded_len(), moov_len);
 
     // Write output atomically via temp path or directly to output_path
-    let mut out = BufWriter::with_capacity(64 * 1024, File::create(output_path)?);
+    let mut out = BufWriter::with_capacity(1024 * 1024, File::create(output_path)?);
     ftyp_node.write_to(&mut out)?;
     final_moov.write_to(&mut out)?;
 
@@ -273,8 +309,8 @@ struct FragRef<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn mux_fragmented_mp4(
-    v_file: &mut BufReader<File>,
-    a_file: &mut BufReader<File>,
+    v_file: &mut PosReader<BufReader<File>>,
+    a_file: &mut PosReader<BufReader<File>>,
     v_boxes: &[BoxHeader],
     a_boxes: &[BoxHeader],
     v_moov: &Mp4Node,
@@ -308,12 +344,11 @@ fn mux_fragmented_mp4(
         ));
     }
 
+    let mut scratch = Vec::<u8>::with_capacity(16 * 1024);
     let mut frags: Vec<FragRef<'_>> = Vec::with_capacity(v_pairs.len() + a_pairs.len());
     for (idx, (moof_hdr, mdat_hdr)) in v_pairs.into_iter().enumerate() {
-        let frag_bytes = read_box_payload(v_file, moof_hdr)?;
-        let frag_tree = parse_container_tree(*b"moof", &frag_bytes)?;
-        let dts = extract_moof_decode_time(&frag_tree).unwrap_or(idx as u64) as f64
-            / f64::from(v_timescale);
+        read_box_payload_into(v_file, moof_hdr, &mut scratch)?;
+        let dts = scan_moof_tfdt(&scratch).unwrap_or(idx as u64) as f64 / f64::from(v_timescale);
         frags.push(FragRef {
             is_video: true,
             decode_time_sec: dts,
@@ -323,10 +358,8 @@ fn mux_fragmented_mp4(
         });
     }
     for (idx, (moof_hdr, mdat_hdr)) in a_pairs.into_iter().enumerate() {
-        let frag_bytes = read_box_payload(a_file, moof_hdr)?;
-        let frag_tree = parse_container_tree(*b"moof", &frag_bytes)?;
-        let dts = extract_moof_decode_time(&frag_tree).unwrap_or(idx as u64) as f64
-            / f64::from(a_timescale);
+        read_box_payload_into(a_file, moof_hdr, &mut scratch)?;
+        let dts = scan_moof_tfdt(&scratch).unwrap_or(idx as u64) as f64 / f64::from(a_timescale);
         frags.push(FragRef {
             is_video: false,
             decode_time_sec: dts,
@@ -343,7 +376,7 @@ fn mux_fragmented_mp4(
             .then_with(|| lhs.order.cmp(&rhs.order))
     });
 
-    let mut out = BufWriter::with_capacity(64 * 1024, File::create(output_path)?);
+    let mut out = BufWriter::with_capacity(1024 * 1024, File::create(output_path)?);
     ftyp_node.write_to(&mut out)?;
     init_box.write_to(&mut out)?;
 
@@ -356,8 +389,8 @@ fn mux_fragmented_mp4(
             &mut *a_file
         };
 
-        let frag_bytes = read_box_payload(src_file, frag.moof_hdr)?;
-        let mut frag_tree = parse_container_tree(*b"moof", &frag_bytes)?;
+        read_box_payload_into(src_file, frag.moof_hdr, &mut scratch)?;
+        let mut frag_tree = parse_container_tree(*b"moof", &scratch)?;
         let mdat_payload_len = frag.mdat_hdr.payload_len();
         let mdat_hdr_len: u64 = if mdat_payload_len.saturating_add(8) > u64::from(u32::MAX) {
             16
@@ -467,30 +500,83 @@ fn build_trex_node(moov: &Mp4Node, target_track_id: u32) -> Mp4Node {
     }
 }
 
-fn extract_moof_decode_time(moof: &Mp4Node) -> Option<u64> {
-    let traf = find_child_node(moof, *b"traf")?;
-    let Mp4Node::Leaf { payload, .. } = find_child_node(traf, *b"tfdt")? else {
-        return None;
-    };
-    let version = *payload.first()?;
-    if version == 0 && payload.len() >= 8 {
-        Some(u64::from(u32::from_be_bytes([
-            payload[4], payload[5], payload[6], payload[7],
-        ])))
-    } else if version == 1 && payload.len() >= 12 {
-        Some(u64::from_be_bytes([
-            payload[4],
-            payload[5],
-            payload[6],
-            payload[7],
-            payload[8],
-            payload[9],
-            payload[10],
-            payload[11],
-        ]))
-    } else {
-        None
+fn scan_moof_tfdt(moof_payload: &[u8]) -> Option<u64> {
+    let mut pos = 0_usize;
+    while pos + 8 <= moof_payload.len() {
+        let (size, hdr_len, kind) = read_child_box_hdr(moof_payload, pos)?;
+        let end = pos.checked_add(size)?;
+        if end > moof_payload.len() {
+            return None;
+        }
+        if &kind == b"traf" {
+            let traf = &moof_payload[pos + hdr_len..end];
+            let mut tpos = 0_usize;
+            while tpos + 8 <= traf.len() {
+                let (tsize, thdr_len, tkind) = read_child_box_hdr(traf, tpos)?;
+                let tend = tpos.checked_add(tsize)?;
+                if tend > traf.len() {
+                    return None;
+                }
+                if &tkind == b"tfdt" {
+                    let payload = &traf[tpos + thdr_len..tend];
+                    let version = *payload.first()?;
+                    return if version == 0 && payload.len() >= 8 {
+                        Some(u64::from(u32::from_be_bytes([
+                            payload[4], payload[5], payload[6], payload[7],
+                        ])))
+                    } else if version == 1 && payload.len() >= 12 {
+                        Some(u64::from_be_bytes([
+                            payload[4],
+                            payload[5],
+                            payload[6],
+                            payload[7],
+                            payload[8],
+                            payload[9],
+                            payload[10],
+                            payload[11],
+                        ]))
+                    } else {
+                        None
+                    };
+                }
+                tpos = tend;
+            }
+        }
+        pos = end;
     }
+    None
+}
+
+fn read_child_box_hdr(buf: &[u8], pos: usize) -> Option<(usize, usize, [u8; 4])> {
+    if buf.len().saturating_sub(pos) < 8 {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+    let kind = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+    let (size, hdr_len) = if size32 == 1 {
+        if buf.len().saturating_sub(pos) < 16 {
+            return None;
+        }
+        let s64 = u64::from_be_bytes([
+            buf[pos + 8],
+            buf[pos + 9],
+            buf[pos + 10],
+            buf[pos + 11],
+            buf[pos + 12],
+            buf[pos + 13],
+            buf[pos + 14],
+            buf[pos + 15],
+        ]);
+        (usize::try_from(s64).ok()?, 16_usize)
+    } else if size32 == 0 {
+        (buf.len() - pos, 8_usize)
+    } else {
+        (size32 as usize, 8_usize)
+    };
+    if size < hdr_len {
+        return None;
+    }
+    Some((size, hdr_len, kind))
 }
 
 fn rewrite_moof_fragment(
@@ -726,12 +812,12 @@ fn compute_trun_data_bytes(payload: &[u8], default_sample_size: u32) -> Result<u
 }
 
 fn copy_file_slice<R: Read + Seek, W: Write>(
-    src: &mut R,
+    src: &mut PosReader<R>,
     offset: u64,
     len: u64,
     dst: &mut W,
 ) -> Result<(), PostError> {
-    src.seek(SeekFrom::Start(offset))?;
+    src.seek_to(offset)?;
     let mut limited = src.take(len);
     let copied = std::io::copy(&mut limited, dst)?;
     if copied != len {
@@ -743,7 +829,7 @@ fn copy_file_slice<R: Read + Seek, W: Write>(
 }
 
 fn scan_top_level_boxes<R: Read + Seek>(
-    reader: &mut R,
+    reader: &mut PosReader<R>,
     file_len: u64,
 ) -> Result<Vec<BoxHeader>, PostError> {
     let mut boxes = Vec::new();
@@ -754,7 +840,7 @@ fn scan_top_level_boxes<R: Read + Seek>(
                 "truncated MP4 box header at EOF".into(),
             ));
         }
-        reader.seek(SeekFrom::Start(offset))?;
+        reader.seek_to(offset)?;
         let mut hdr = [0_u8; 8];
         reader.read_exact(&mut hdr)?;
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -796,7 +882,20 @@ fn find_box(boxes: &[BoxHeader], kind: [u8; 4]) -> Option<&BoxHeader> {
     boxes.iter().find(|b| b.kind == kind)
 }
 
-fn read_box_payload<R: Read + Seek>(reader: &mut R, hdr: &BoxHeader) -> Result<Vec<u8>, PostError> {
+fn read_box_payload<R: Read + Seek>(
+    reader: &mut PosReader<R>,
+    hdr: &BoxHeader,
+) -> Result<Vec<u8>, PostError> {
+    let mut buf = Vec::new();
+    read_box_payload_into(reader, hdr, &mut buf)?;
+    Ok(buf)
+}
+
+fn read_box_payload_into<R: Read + Seek>(
+    reader: &mut PosReader<R>,
+    hdr: &BoxHeader,
+    buf: &mut Vec<u8>,
+) -> Result<(), PostError> {
     let len = usize::try_from(hdr.payload_len()).map_err(|_| {
         PostError::InvalidContainer("MP4 metadata box exceeds addressable size".into())
     })?;
@@ -805,10 +904,10 @@ fn read_box_payload<R: Read + Seek>(reader: &mut R, hdr: &BoxHeader) -> Result<V
             "MP4 metadata box exceeds 128 MiB safety limit".into(),
         ));
     }
-    reader.seek(SeekFrom::Start(hdr.payload_offset()))?;
-    let mut buf = vec![0_u8; len];
-    reader.read_exact(&mut buf)?;
-    Ok(buf)
+    reader.seek_to(hdr.payload_offset())?;
+    buf.resize(len, 0);
+    reader.read_exact(buf)?;
+    Ok(())
 }
 
 fn parse_container_tree(kind: [u8; 4], bytes: &[u8]) -> Result<Mp4Node, PostError> {
@@ -1231,8 +1330,9 @@ mod tests {
 
         mux_mp4_tracks(&v_path, &a_path, &out_path).unwrap();
 
-        let mut out_file = BufReader::new(File::open(&out_path).unwrap());
-        let out_len = out_file.seek(SeekFrom::End(0)).unwrap();
+        let raw_out = File::open(&out_path).unwrap();
+        let out_len = raw_out.metadata().unwrap().len();
+        let mut out_file = PosReader::new(BufReader::new(raw_out));
         let boxes = scan_top_level_boxes(&mut out_file, out_len).unwrap();
         assert_eq!(&boxes[0].kind, b"ftyp");
         assert_eq!(&boxes[1].kind, b"moov");
@@ -1276,12 +1376,12 @@ mod tests {
         let a_off = u64::from(read_stco_off(&children[2]));
 
         let mut got_v = vec![0_u8; v_payload.len()];
-        out_file.seek(SeekFrom::Start(v_off)).unwrap();
+        out_file.seek_to(v_off).unwrap();
         out_file.read_exact(&mut got_v).unwrap();
         assert_eq!(&got_v, v_payload);
 
         let mut got_a = vec![0_u8; a_payload.len()];
-        out_file.seek(SeekFrom::Start(a_off)).unwrap();
+        out_file.seek_to(a_off).unwrap();
         out_file.read_exact(&mut got_a).unwrap();
         assert_eq!(&got_a, a_payload);
     }
@@ -1390,8 +1490,9 @@ mod tests {
 
         mux_mp4_tracks(&v_path, &a_path, &out_path).unwrap();
 
-        let mut out_file = BufReader::new(File::open(&out_path).unwrap());
-        let out_len = out_file.seek(SeekFrom::End(0)).unwrap();
+        let raw_out = File::open(&out_path).unwrap();
+        let out_len = raw_out.metadata().unwrap().len();
+        let mut out_file = PosReader::new(BufReader::new(raw_out));
         let boxes = scan_top_level_boxes(&mut out_file, out_len).unwrap();
 
         // ftyp, moov, plus 4 (moof, mdat) pairs = 10 top-level boxes
