@@ -88,9 +88,29 @@ fn cli_list_extractors_prints_all_registered() {
             "twitch",
             "soundcloud",
             "reddit",
+            "tiktok",
+            "instagram",
+            "twitter",
+            "dailymotion",
             "generic"
         ]
     );
+}
+
+#[test]
+fn cli_help_exposes_phase3_auth_flags() {
+    let bin = env!("CARGO_BIN_EXE_ytdlprs");
+    let out = Command::new(bin).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for flag in [
+        "--cookies-from-browser",
+        "--netrc",
+        "--username",
+        "--password",
+    ] {
+        assert!(stdout.contains(flag), "missing {flag} in --help output");
+    }
 }
 
 #[tokio::test]

@@ -138,6 +138,22 @@ pub struct Args {
     #[arg(long = "cookies", value_name = "FILE")]
     pub cookies: Option<PathBuf>,
 
+    /// Load cookies from browser (`BROWSER[+KEYRING][:PROFILE][::CONTAINER]`)
+    #[arg(long = "cookies-from-browser", value_name = "BROWSER")]
+    pub cookies_from_browser: Option<String>,
+
+    /// Use .netrc authentication data
+    #[arg(short = 'n', long = "netrc")]
+    pub netrc: bool,
+
+    /// Login with this account ID
+    #[arg(short = 'u', long = "username", value_name = "USERNAME")]
+    pub username: Option<String>,
+
+    /// Account password
+    #[arg(short = 'p', long = "password", value_name = "PASSWORD")]
+    pub password: Option<String>,
+
     /// Socket timeout in seconds
     #[arg(long = "socket-timeout", default_value_t = 20)]
     pub socket_timeout: u64,

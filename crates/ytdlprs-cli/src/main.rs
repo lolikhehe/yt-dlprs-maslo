@@ -116,6 +116,10 @@ async fn run(args: Args) -> Result<(), String> {
         connect_timeout: Duration::from_secs(10),
         default_headers,
         cookies_file: args.cookies.clone(),
+        cookies_from_browser: args.cookies_from_browser.clone(),
+        netrc: args.netrc,
+        username: args.username.clone(),
+        password: args.password.clone(),
         rate_limit_bytes_per_sec,
         retry_policy: RetryPolicy {
             max_retries: args.retries,
