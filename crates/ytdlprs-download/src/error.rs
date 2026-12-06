@@ -20,6 +20,9 @@ pub enum DownloadError {
     #[error("download destination already exists: {0}")]
     AlreadyExists(String),
 
+    #[error("file is larger than max-filesize ({actual} bytes > {limit} bytes)")]
+    FileTooLarge { limit: u64, actual: u64 },
+
     #[error("download failed after retries: {0}")]
     Failed(String),
 

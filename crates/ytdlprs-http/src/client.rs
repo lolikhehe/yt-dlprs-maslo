@@ -332,6 +332,57 @@ impl HttpClient {
         .await
     }
 
+    /// Probe resource length and byte-range support via a minimal `GET Range: bytes=0-0`.
+    /// Useful when CDNs (such as `YouTube` `googlevideo.com`) reject `HEAD` or unbounded `GET` with 403.
+    pub async fn probe_range(
+        &self,
+        url: &str,
+        extra_headers: &BTreeMap<String, String>,
+        cancel: &CancellationToken,
+    ) -> Result<HeadInfo, HttpError> {
+        let mut headers = build_header_map(extra_headers)?;
+        headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+        let resp = retry_async(&self.retry_policy, cancel, |_| async {
+            let resp = self.client.get(url).headers(headers.clone()).send().await?;
+            ensure_success(resp, url)
+        })
+        .await?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let final_url = resp.url().to_string();
+
+        if status == 206 {
+            let content_length = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total);
+            return Ok(HeadInfo {
+                content_length,
+                accept_ranges: true,
+                content_type,
+                final_url,
+            });
+        }
+
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| resp.content_length());
+        Ok(HeadInfo {
+            content_length,
+            accept_ranges: false,
+            content_type,
+            final_url,
+        })
+    }
+
     pub async fn get_stream(
         &self,
         url: &str,
@@ -408,6 +459,15 @@ fn ensure_success(resp: Response, url: &str) -> Result<Response, HttpError> {
             url: url.to_owned(),
             retry_after,
         })
+    }
+}
+
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.trim().rsplit_once('/')?;
+    if total_str == "*" {
+        None
+    } else {
+        total_str.trim().parse::<u64>().ok()
     }
 }
 

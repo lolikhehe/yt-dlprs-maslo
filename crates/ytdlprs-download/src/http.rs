@@ -32,9 +32,24 @@ pub async fn download_http(
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let head = http.head(url, headers, cancel).await.ok();
+    let mut head = http.head(url, headers, cancel).await.ok();
+    if head
+        .as_ref()
+        .is_none_or(|h| !h.accept_ranges || h.content_length.is_none())
+        && let Ok(probed) = http.probe_range(url, headers, cancel).await
+    {
+        head = Some(probed);
+    }
+
     let total_size = head.as_ref().and_then(|h| h.content_length).or(known_size);
     let accept_ranges = head.as_ref().is_some_and(|h| h.accept_ranges);
+
+    if let Some(limit) = config.max_filesize
+        && let Some(actual) = total_size
+        && actual > limit
+    {
+        return Err(DownloadError::FileTooLarge { limit, actual });
+    }
 
     let effective_url = head
         .as_ref()
@@ -43,15 +58,20 @@ pub async fn download_http(
 
     if accept_ranges
         && let Some(size) = total_size
-        && size >= config.min_chunk_size
-        && config.connections > 1
+        && size > 0
     {
+        let chunk_count = if size >= config.min_chunk_size && config.connections > 1 {
+            config.connections
+        } else {
+            1
+        };
         return download_http_ranged(
             &effective_url,
             headers,
             dest_path,
             part_path,
             size,
+            chunk_count,
             http,
             config,
             progress_cb,
@@ -82,6 +102,7 @@ async fn download_http_ranged(
     dest_path: &Path,
     part_path: &Path,
     total_size: u64,
+    chunk_count: usize,
     http: &HttpClient,
     config: &DownloadConfig,
     progress_cb: Option<&ProgressCallback>,
@@ -103,7 +124,7 @@ async fn download_http_ranged(
             .truncate(true)
             .open(part_path)?;
         file.set_len(total_size)?;
-        let fresh = HttpResumeState::split_range(total_size, config.connections);
+        let fresh = HttpResumeState::split_range(total_size, chunk_count);
         save_state_atomic(&state_path, &fresh)?;
         fresh
     };
@@ -234,6 +255,8 @@ async fn download_chunk_with_retries(
     }
 }
 
+const MAX_SINGLE_RANGE_BYTES: u64 = 10 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_range_to_file(
     url: &str,
@@ -248,53 +271,59 @@ async fn stream_range_to_file(
     progress_cb: Option<&ProgressCallback>,
     cancel: &CancellationToken,
 ) -> Result<(), DownloadError> {
-    let (status, _len, mut stream) = http
-        .get_range_stream(url, start_offset, Some(end), headers, cancel)
-        .await?;
-
-    if status != 206 && start_offset > 0 {
-        return Err(DownloadError::Failed(format!(
-            "server returned status {status} instead of 206 Partial Content"
-        )));
-    }
-
     let file = OpenOptions::new().write(true).open(part_path)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
     writer.seek(SeekFrom::Start(start_offset))?;
 
-    let expected_remaining = (end - start_offset) + 1;
-    let mut written_this_attempt = 0_u64;
+    let mut cursor = start_offset;
+    while cursor <= end {
+        let slice_end = end.min(cursor.saturating_add(MAX_SINGLE_RANGE_BYTES - 1));
+        let expected_remaining = (slice_end - cursor) + 1;
+        let (status, _len, mut stream) = http
+            .get_range_stream(url, cursor, Some(slice_end), headers, cancel)
+            .await?;
 
-    while let Some(item) = tokio::select! {
-        () = cancel.cancelled() => return Err(DownloadError::Cancelled),
-        next = stream.next() => next,
-    } {
-        let chunk = item.map_err(ytdlprs_http::HttpError::Transport)?;
-        let take_len = ((expected_remaining - written_this_attempt) as usize).min(chunk.len());
-        if take_len == 0 {
-            break;
+        if status != 206 && cursor > 0 {
+            return Err(DownloadError::Failed(format!(
+                "server returned status {status} instead of 206 Partial Content"
+            )));
         }
-        if let Some(rl) = http.rate_limiter() {
-            rl.acquire(take_len).await;
+
+        let mut written_this_slice = 0_u64;
+        while let Some(item) = tokio::select! {
+            () = cancel.cancelled() => return Err(DownloadError::Cancelled),
+            next = stream.next() => next,
+        } {
+            let chunk = item.map_err(ytdlprs_http::HttpError::Transport)?;
+            let take_len = ((expected_remaining - written_this_slice) as usize).min(chunk.len());
+            if take_len == 0 {
+                break;
+            }
+            if let Some(rl) = http.rate_limiter() {
+                rl.acquire(take_len).await;
+            }
+            writer.write_all(&chunk[..take_len])?;
+            written_this_slice += take_len as u64;
+            {
+                let mut guard = shared_state.lock().expect("resume state lock");
+                guard.chunks[chunk_idx].written += take_len as u64;
+            }
+            progress.add_bytes(take_len as u64, progress_cb);
+            if written_this_slice >= expected_remaining {
+                break;
+            }
         }
-        writer.write_all(&chunk[..take_len])?;
-        written_this_attempt += take_len as u64;
-        {
-            let mut guard = shared_state.lock().expect("resume state lock");
-            guard.chunks[chunk_idx].written += take_len as u64;
+
+        if written_this_slice < expected_remaining {
+            writer.flush()?;
+            return Err(DownloadError::Failed(format!(
+                "truncated chunk {chunk_idx}: wrote {written_this_slice} of {expected_remaining}"
+            )));
         }
-        progress.add_bytes(take_len as u64, progress_cb);
-        if written_this_attempt >= expected_remaining {
-            break;
-        }
+        cursor = slice_end + 1;
     }
 
     writer.flush()?;
-    if written_this_attempt < expected_remaining {
-        return Err(DownloadError::Failed(format!(
-            "truncated chunk {chunk_idx}: wrote {written_this_attempt} of {expected_remaining}"
-        )));
-    }
     Ok(())
 }
 
@@ -361,6 +390,16 @@ async fn download_http_single(
             next = stream.next() => next,
         } {
             let chunk = item.map_err(ytdlprs_http::HttpError::Transport)?;
+            if let Some(limit) = config.max_filesize
+                && written_total + chunk.len() as u64 > limit
+            {
+                drop(writer);
+                let _ = std::fs::remove_file(part_path);
+                return Err(DownloadError::FileTooLarge {
+                    limit,
+                    actual: written_total + chunk.len() as u64,
+                });
+            }
             if let Some(rl) = http.rate_limiter() {
                 rl.acquire(chunk.len()).await;
             }
@@ -369,7 +408,13 @@ async fn download_http_single(
             progress.add_bytes(chunk.len() as u64, progress_cb);
         }
     } else {
-        let (_len, mut stream) = http.get_stream(url, headers, cancel).await?;
+        let (len_opt, mut stream) = http.get_stream(url, headers, cancel).await?;
+        if let Some(limit) = config.max_filesize
+            && let Some(actual) = len_opt
+            && actual > limit
+        {
+            return Err(DownloadError::FileTooLarge { limit, actual });
+        }
         let file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -382,6 +427,16 @@ async fn download_http_single(
             next = stream.next() => next,
         } {
             let chunk = item.map_err(ytdlprs_http::HttpError::Transport)?;
+            if let Some(limit) = config.max_filesize
+                && written_total + chunk.len() as u64 > limit
+            {
+                drop(writer);
+                let _ = std::fs::remove_file(part_path);
+                return Err(DownloadError::FileTooLarge {
+                    limit,
+                    actual: written_total + chunk.len() as u64,
+                });
+            }
             if let Some(rl) = http.rate_limiter() {
                 rl.acquire(chunk.len()).await;
             }

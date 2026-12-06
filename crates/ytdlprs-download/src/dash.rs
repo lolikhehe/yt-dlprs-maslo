@@ -79,6 +79,16 @@ pub async fn download_dash(
         } else {
             http.get_bytes(init_url, headers, cancel).await?
         };
+        if let Some(limit) = config.max_filesize
+            && init_bytes.len() as u64 > limit
+        {
+            drop(writer);
+            let _ = std::fs::remove_file(part_path);
+            return Err(DownloadError::FileTooLarge {
+                limit,
+                actual: init_bytes.len() as u64,
+            });
+        }
         writer.write_all(&init_bytes)?;
         total_written += init_bytes.len() as u64;
         progress.add_bytes(init_bytes.len() as u64, progress_cb);
@@ -87,9 +97,11 @@ pub async fn download_dash(
     let segments = Arc::new(rep.segments);
     let frag_retries = config.fragment_retries;
 
-    let written_segments = run_ordered_segment_pipeline(
+    let written_segments = match run_ordered_segment_pipeline(
         total_segments,
         config.concurrent_fragments,
+        total_written,
+        config.max_filesize,
         &mut writer,
         &progress,
         progress_cb,
@@ -104,7 +116,17 @@ pub async fn download_dash(
             })
         },
     )
-    .await?;
+    .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            drop(writer);
+            if matches!(e, DownloadError::FileTooLarge { .. }) {
+                let _ = std::fs::remove_file(part_path);
+            }
+            return Err(e);
+        }
+    };
 
     total_written += written_segments;
     drop(writer);

@@ -20,6 +20,7 @@ pub struct DownloadConfig {
     pub retries: u32,
     pub fragment_retries: u32,
     pub overwrite: bool,
+    pub max_filesize: Option<u64>,
 }
 
 impl Default for DownloadConfig {
@@ -33,6 +34,7 @@ impl Default for DownloadConfig {
             retries: 10,
             fragment_retries: 10,
             overwrite: true,
+            max_filesize: None,
         }
     }
 }
@@ -79,6 +81,13 @@ impl DownloadEngine {
                 "format '{}' requires JS signature deciphering which is not yet supported for this URL",
                 format.format_id
             )));
+        }
+
+        if let Some(limit) = self.config.max_filesize
+            && let Some(actual) = format.effective_filesize()
+            && actual > limit
+        {
+            return Err(DownloadError::FileTooLarge { limit, actual });
         }
 
         if dest_path.exists() && !self.config.overwrite {

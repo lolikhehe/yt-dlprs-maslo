@@ -15,9 +15,12 @@ use crate::progress::{ProgressCallback, ProgressState};
 
 pub type SegmentFetchFuture = Pin<Box<dyn Future<Output = Result<Bytes, DownloadError>> + Send>>;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_ordered_segment_pipeline<F>(
     total_segments: usize,
     concurrency: usize,
+    initial_bytes: u64,
+    max_filesize: Option<u64>,
     writer: &mut BufWriter<File>,
     progress: &Arc<ProgressState>,
     progress_cb: Option<&ProgressCallback>,
@@ -31,6 +34,8 @@ where
     run_bounded_window(
         total_segments,
         workers,
+        initial_bytes,
+        max_filesize,
         writer,
         progress,
         progress_cb,
@@ -40,9 +45,12 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_bounded_window<F>(
     total_segments: usize,
     workers: usize,
+    initial_bytes: u64,
+    max_filesize: Option<u64>,
     writer: &mut BufWriter<File>,
     progress: &Arc<ProgressState>,
     progress_cb: Option<&ProgressCallback>,
@@ -90,6 +98,15 @@ where
                     reorder_buf.insert(idx, data);
 
                     while let Some(buf) = reorder_buf.remove(&next_write) {
+                        if let Some(limit) = max_filesize
+                            && initial_bytes + total_written + buf.len() as u64 > limit
+                        {
+                            join_set.abort_all();
+                            return Err(DownloadError::FileTooLarge {
+                                limit,
+                                actual: initial_bytes + total_written + buf.len() as u64,
+                            });
+                        }
                         writer.write_all(&buf)?;
                         total_written += buf.len() as u64;
                         next_write += 1;
