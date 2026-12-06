@@ -127,7 +127,8 @@ pub async fn search_soundcloud(
             extractor: "soundcloud",
             message: "could not discover SoundCloud client_id for search".into(),
         })?;
-    let limit_str = cap.to_string();
+    let fetch_limit = (cap.saturating_mul(3)).clamp(10, 50);
+    let limit_str = fetch_limit.to_string();
     let search_url = Url::parse_with_params(
         "https://api-v2.soundcloud.com/search/tracks",
         &[
@@ -144,48 +145,10 @@ pub async fn search_soundcloud(
     let root: Value = http
         .get_json(search_url.as_str(), &options.extra_headers, cancel)
         .await?;
-    let mut entries = Vec::new();
-    if let Some(items) = root.get("collection").and_then(Value::as_array) {
-        for tr in items.iter().take(cap) {
-            let Some(tid) = tr.get("id").and_then(Value::as_u64).map(|n| n.to_string()) else {
-                continue;
-            };
-            let Some(turl) = tr.get("permalink_url").and_then(Value::as_str) else {
-                continue;
-            };
-            let track_title = tr.get("title").and_then(Value::as_str).map(str::to_owned);
-            let track_dur = tr
-                .get("duration")
-                .and_then(Value::as_f64)
-                .map(|ms| ms / 1000.0);
-            let uploader = tr
-                .pointer("/user/username")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let thumb = tr
-                .get("artwork_url")
-                .and_then(Value::as_str)
-                .map(|a| a.replace("-large.", "-t500x500."));
-            let genres = tr
-                .get("genre")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|g| !g.is_empty())
-                .map(|g| vec![g.to_owned()]);
-            entries.push(PlaylistEntry {
-                id: tid,
-                title: track_title,
-                url: turl.to_owned(),
-                duration: track_dur,
-                webpage_url: Some(turl.to_owned()),
-                uploader: uploader.clone(),
-                artist: uploader,
-                thumbnail: thumb,
-                genres,
-                ..Default::default()
-            });
-        }
-    }
+    let entries = root
+        .get("collection")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |items| parse_sc_search_entries(items, cap));
 
     let count = entries.len();
     Ok(ExtractResult::Playlist(Box::new(PlaylistInfo {
@@ -198,6 +161,102 @@ pub async fn search_soundcloud(
         playlist_count: Some(count),
         entries,
     })))
+}
+
+fn is_encrypted_transcoding(tr: &Value) -> bool {
+    let proto_raw = tr
+        .pointer("/format/protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("progressive");
+    let url = tr.get("url").and_then(Value::as_str).unwrap_or("");
+    proto_raw.contains("encrypted") || url.contains("encrypted-hls")
+}
+
+fn is_abr_transcoding(tr: &Value) -> bool {
+    let preset = tr.get("preset").and_then(Value::as_str).unwrap_or("");
+    let mime = tr
+        .pointer("/format/mime_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    preset.starts_with("abr") || mime.contains("mpegurl")
+}
+
+/// Rank `SoundCloud` search hits so full unencrypted tracks (0) come before
+/// 30-second Go+ previews (1) and DRM-only/blocked entries (2).
+fn search_track_playability_rank(tr: &Value) -> u8 {
+    let policy = tr.get("policy").and_then(Value::as_str).unwrap_or("");
+    if policy.eq_ignore_ascii_case("BLOCK") {
+        return 2;
+    }
+    let is_snip = policy.eq_ignore_ascii_case("SNIP");
+
+    if let Some(transcodings) = tr.pointer("/media/transcodings").and_then(Value::as_array) {
+        let has_full_unencrypted = !is_snip
+            && transcodings.iter().any(|t| {
+                !is_encrypted_transcoding(t)
+                    && !t.get("snipped").and_then(Value::as_bool).unwrap_or(false)
+            });
+        if has_full_unencrypted {
+            return 0;
+        }
+        let has_any_unencrypted = transcodings.iter().any(|t| !is_encrypted_transcoding(t));
+        return if has_any_unencrypted { 1 } else { 2 };
+    }
+
+    u8::from(is_snip)
+}
+
+fn parse_sc_search_entries(items: &[Value], cap: usize) -> Vec<PlaylistEntry> {
+    let mut ranked: Vec<(u8, PlaylistEntry)> = Vec::with_capacity(items.len());
+    for tr in items {
+        let Some(tid) = tr.get("id").and_then(Value::as_u64).map(|n| n.to_string()) else {
+            continue;
+        };
+        let Some(turl) = tr.get("permalink_url").and_then(Value::as_str) else {
+            continue;
+        };
+        let track_title = tr.get("title").and_then(Value::as_str).map(str::to_owned);
+        let track_dur = tr
+            .get("duration")
+            .and_then(Value::as_f64)
+            .map(|ms| ms / 1000.0);
+        let uploader = tr
+            .pointer("/user/username")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let thumb = tr
+            .get("artwork_url")
+            .and_then(Value::as_str)
+            .map(|a| a.replace("-large.", "-t500x500."));
+        let genres = tr
+            .get("genre")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(|g| vec![g.to_owned()]);
+        let rank = search_track_playability_rank(tr);
+        ranked.push((
+            rank,
+            PlaylistEntry {
+                id: tid,
+                title: track_title,
+                url: turl.to_owned(),
+                duration: track_dur,
+                webpage_url: Some(turl.to_owned()),
+                uploader: uploader.clone(),
+                artist: uploader,
+                thumbnail: thumb,
+                genres,
+                ..Default::default()
+            },
+        ));
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked
+        .into_iter()
+        .take(cap)
+        .map(|(_, entry)| entry)
+        .collect()
 }
 
 #[must_use]
@@ -543,29 +602,32 @@ fn parse_sound_object(
         .pointer("/media/transcodings")
         .and_then(Value::as_array)
     {
-        let has_unencrypted = transcodings.iter().any(|tr| {
-            let proto_raw = tr
-                .pointer("/format/protocol")
-                .and_then(Value::as_str)
-                .unwrap_or("progressive");
-            let url = tr.get("url").and_then(Value::as_str).unwrap_or("");
-            !proto_raw.contains("encrypted") && !url.contains("encrypted-hls")
-        });
+        let has_unencrypted = transcodings.iter().any(|tr| !is_encrypted_transcoding(tr));
+        if !transcodings.is_empty() && !has_unencrypted {
+            return Err(ExtractError::Unavailable {
+                extractor: "soundcloud",
+                reason: format!("SoundCloud track '{id}' only provides DRM-encrypted streams"),
+            });
+        }
+        let has_direct_unencrypted = transcodings
+            .iter()
+            .any(|tr| !is_encrypted_transcoding(tr) && !is_abr_transcoding(tr));
 
         for (idx, tr) in transcodings.iter().enumerate() {
             let Some(raw_url) = tr.get("url").and_then(Value::as_str) else {
                 continue;
             };
+            if is_encrypted_transcoding(tr) {
+                continue;
+            }
+            if has_direct_unencrypted && is_abr_transcoding(tr) {
+                continue;
+            }
             let preset = tr.get("preset").and_then(Value::as_str).unwrap_or("audio");
             let proto_raw = tr
                 .pointer("/format/protocol")
                 .and_then(Value::as_str)
                 .unwrap_or("progressive");
-            if has_unencrypted
-                && (proto_raw.contains("encrypted") || raw_url.contains("encrypted-hls"))
-            {
-                continue;
-            }
             let mime = tr
                 .pointer("/format/mime_type")
                 .and_then(Value::as_str)
@@ -580,7 +642,14 @@ fn parse_sound_object(
             let (ext, acodec, abr) = if mime.contains("opus") || preset.starts_with("opus") {
                 ("opus", "opus", Some(64.0))
             } else if mime.contains("mp4") || preset.starts_with("aac") {
-                ("m4a", "aac", Some(160.0))
+                let rate = if preset.contains("96") {
+                    96.0
+                } else if preset.contains("256") {
+                    256.0
+                } else {
+                    160.0
+                };
+                ("m4a", "aac", Some(rate))
             } else {
                 ("mp3", "mp3", Some(128.0))
             };
@@ -875,5 +944,127 @@ mod tests {
             }
             ExtractResult::Playlist(_) => panic!("expected Video"),
         }
+    }
+
+    #[test]
+    fn rejects_drm_only_soundcloud_track() {
+        let hydration = serde_json::json!([
+            {
+                "hydratable": "sound",
+                "data": {
+                    "id": 99999,
+                    "title": "DRM Only",
+                    "media": {
+                        "transcodings": [
+                            {
+                                "url": "https://api-v2.soundcloud.com/media/soundcloud:tracks:99999/enc/ctr-encrypted-hls",
+                                "preset": "aac_160k",
+                                "format": { "protocol": "ctr-encrypted-hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" }
+                            }
+                        ]
+                    }
+                }
+            }
+        ]);
+        let err = parse_sc_hydration(
+            "https://soundcloud.com/artist/drm-only",
+            &hydration,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExtractError::Unavailable { .. }));
+    }
+
+    #[test]
+    fn skips_abr_when_direct_unencrypted_exists_and_sets_aac_96k_bitrate() {
+        let hydration = serde_json::json!([
+            {
+                "hydratable": "sound",
+                "data": {
+                    "id": 2_164_070_985_u64,
+                    "title": "Full Track",
+                    "media": {
+                        "transcodings": [
+                            {
+                                "url": "https://api-v2.soundcloud.com/media/soundcloud:tracks:2164070985/a/stream/hls",
+                                "preset": "aac_160k",
+                                "format": { "protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" }
+                            },
+                            {
+                                "url": "https://api-v2.soundcloud.com/media/soundcloud:tracks:2164070985/b/stream/hls",
+                                "preset": "aac_96k",
+                                "format": { "protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" }
+                            },
+                            {
+                                "url": "https://api-v2.soundcloud.com/media/soundcloud:tracks:2164070985/c/stream/hls",
+                                "preset": "abr_sq",
+                                "format": { "protocol": "hls", "mime_type": "audio/mpegurl" }
+                            }
+                        ]
+                    }
+                }
+            }
+        ]);
+        let res = parse_sc_hydration(
+            "https://soundcloud.com/artist/full-track",
+            &hydration,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let ExtractResult::Video(info) = res else {
+            panic!("expected Video");
+        };
+        assert_eq!(info.formats.len(), 2);
+        assert_eq!(info.formats[0].abr, Some(160.0));
+        assert_eq!(info.formats[1].abr, Some(96.0));
+    }
+
+    #[test]
+    fn ranks_full_unencrypted_search_tracks_ahead_of_snipped_and_drm() {
+        let items = vec![
+            serde_json::json!({
+                "id": 1,
+                "title": "Preview Only",
+                "permalink_url": "https://soundcloud.com/a/preview",
+                "policy": "SNIP",
+                "duration": 30000,
+                "media": {
+                    "transcodings": [
+                        { "url": "https://api-v2.soundcloud.com/media/1/preview/hls", "snipped": true, "format": { "protocol": "hls" } }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "id": 2,
+                "title": "DRM Only",
+                "permalink_url": "https://soundcloud.com/a/drm",
+                "policy": "ALLOW",
+                "duration": 180_000,
+                "media": {
+                    "transcodings": [
+                        { "url": "https://api-v2.soundcloud.com/media/2/stream/ctr-encrypted-hls", "snipped": false, "format": { "protocol": "ctr-encrypted-hls" } }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "id": 3,
+                "title": "Full Playable",
+                "permalink_url": "https://soundcloud.com/a/full",
+                "policy": "ALLOW",
+                "duration": 195_430,
+                "media": {
+                    "transcodings": [
+                        { "url": "https://api-v2.soundcloud.com/media/3/stream/hls", "snipped": false, "format": { "protocol": "hls" } }
+                    ]
+                }
+            }),
+        ];
+        let top1 = parse_sc_search_entries(&items, 1);
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].id, "3");
+
+        let all = parse_sc_search_entries(&items, 3);
+        let ids: Vec<&str> = all.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["3", "1", "2"]);
     }
 }

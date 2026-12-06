@@ -266,6 +266,7 @@ async fn run_async(
     });
 
     let mut completed_count = 0_usize;
+    let mut last_ignored_error: Option<String> = None;
 
     for url in urls {
         if cancel.is_cancelled() {
@@ -286,6 +287,7 @@ async fn run_async(
                 if !args.quiet {
                     eprintln!("ERROR: {err}");
                 }
+                last_ignored_error = Some(err.to_string());
                 continue;
             }
             Err(err) => return Err(err.to_string()),
@@ -317,6 +319,7 @@ async fn run_async(
                         if !args.quiet {
                             eprintln!("ERROR: {e}");
                         }
+                        last_ignored_error = Some(e);
                     }
                     Err(e) => return Err(e),
                 }
@@ -428,6 +431,7 @@ async fn run_async(
                             if !args.quiet {
                                 eprintln!("ERROR: {e}");
                             }
+                            last_ignored_error = Some(e.to_string());
                             continue;
                         }
                         Err(e) => return Err(e.to_string()),
@@ -457,6 +461,7 @@ async fn run_async(
                                 if !args.quiet {
                                     eprintln!("ERROR: {e}");
                                 }
+                                last_ignored_error = Some(e);
                             }
                             Err(e) => return Err(e),
                         }
@@ -464,6 +469,12 @@ async fn run_async(
                 }
             }
         }
+    }
+
+    if completed_count == 0
+        && let Some(err) = last_ignored_error
+    {
+        return Err(err);
     }
 
     Ok(())
