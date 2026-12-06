@@ -37,6 +37,30 @@ struct InnerTubeClientSpec {
 
 const CLIENT_SPECS: &[InnerTubeClientSpec] = &[
     InnerTubeClientSpec {
+        key: "visionos",
+        client_name: "VISIONOS",
+        client_version: "1.02",
+        client_id: "101",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        device_make: Some("Apple"),
+        device_model: Some("RealityDevice17,1"),
+        os_name: Some("visionOS"),
+        os_version: Some("26.5.23O471"),
+        android_sdk: None,
+    },
+    InnerTubeClientSpec {
+        key: "ios_producer",
+        client_name: "IOS_PRODUCER",
+        client_version: "0.147.945",
+        client_id: "92",
+        user_agent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        device_make: Some("Apple"),
+        device_model: Some("iPhone16,2"),
+        os_name: Some("iPhone"),
+        os_version: Some("18.3.2.22D82"),
+        android_sdk: None,
+    },
+    InnerTubeClientSpec {
         key: "android_vr",
         client_name: "ANDROID_VR",
         client_version: "1.65.10",
@@ -98,7 +122,15 @@ const CLIENT_SPECS: &[InnerTubeClientSpec] = &[
     },
 ];
 
-pub const DEFAULT_FALLBACK_CLIENT_KEYS: &[&str] = &["android_vr", "ios", "android", "tv", "web"];
+pub const DEFAULT_FALLBACK_CLIENT_KEYS: &[&str] = &[
+    "visionos",
+    "ios_producer",
+    "android_vr",
+    "ios",
+    "android",
+    "tv",
+    "web",
+];
 
 #[must_use]
 pub fn client_user_agent_for_key(key: &str) -> Option<&'static str> {

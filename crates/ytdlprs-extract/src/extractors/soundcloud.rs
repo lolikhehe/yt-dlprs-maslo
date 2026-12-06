@@ -428,11 +428,9 @@ async fn resolve_transcoding_endpoints(
         }
     }
 
-    if info
-        .formats
-        .iter()
-        .all(|f| f.url.contains("api-v2.soundcloud.com/media/"))
-    {
+    info.formats
+        .retain(|f| !f.url.contains("api-v2.soundcloud.com/media/"));
+    if info.formats.is_empty() {
         return Err(ExtractError::ExtractionFailed {
             extractor: "soundcloud",
             message: "failed to resolve SoundCloud stream URLs (HTTP 401/missing client_id)".into(),
