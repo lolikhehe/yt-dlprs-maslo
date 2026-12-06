@@ -127,16 +127,32 @@ impl OutputTemplate {
             }
         }
 
-        // Split on path separators and sanitize each component individually
+        // Split on path separators and sanitize each component individually,
+        // preserving POSIX leading `/` and Windows `X:\` drive roots.
         let mut path = PathBuf::new();
-        let parts: Vec<&str> = raw_out.split(['/', '\\']).collect();
+        let raw_bytes = raw_out.as_bytes();
+        let rest = if let Some(stripped) = raw_out.strip_prefix('/') {
+            path.push("/");
+            stripped
+        } else if raw_bytes.len() >= 3
+            && raw_bytes[0].is_ascii_alphabetic()
+            && raw_bytes[1] == b':'
+            && (raw_bytes[2] == b'/' || raw_bytes[2] == b'\\')
+        {
+            let drive = raw_bytes[0] as char;
+            path.push(format!("{drive}:{}", std::path::MAIN_SEPARATOR));
+            &raw_out[3..]
+        } else {
+            raw_out.as_str()
+        };
+
+        let parts: Vec<&str> = rest.split(['/', '\\']).collect();
         let last_idx = parts.len().saturating_sub(1);
 
         for (idx, part) in parts.iter().enumerate() {
             if part.is_empty() {
                 continue;
             }
-            // Preserve Windows drive prefix like "C:" or "."
             if idx == 0 && (*part == "." || (part.len() == 2 && part.as_bytes()[1] == b':')) {
                 path.push(part);
                 continue;
@@ -213,6 +229,10 @@ fn lookup_field(info: &MediaInfo, ext_override: Option<&str>, key: &str) -> Opti
     match key {
         "id" => Some(info.id.clone()),
         "title" | "fulltitle" => Some(info.title.clone()),
+        "track" => info.track.clone(),
+        "artist" => info.artist.clone(),
+        "creator" => info.creator.clone(),
+        "album" => info.album.clone(),
         "ext" => Some(ext_override.unwrap_or(&info.ext).to_owned()),
         "extractor" => Some(info.extractor.clone()),
         "extractor_key" => Some(info.extractor_key.clone()),
@@ -363,6 +383,31 @@ mod tests {
         assert_eq!(sanitize_filename("CON.mp4", false, true), "_CON.mp4");
         assert_eq!(sanitize_filename("nul", false, true), "_nul");
         assert_eq!(sanitize_filename("test...", false, true), "test");
+    }
+
+    #[test]
+    fn preserves_absolute_posix_and_windows_paths() {
+        let info = MediaInfo {
+            id: "1".into(),
+            title: "song".into(),
+            ext: "m4a".into(),
+            ..Default::default()
+        };
+        let posix_tmpl = OutputTemplate::parse("/data/dl/audio.%(ext)s").unwrap();
+        let posix_path = posix_tmpl.render(&info, Some("m4a"), false, false);
+        assert_eq!(
+            posix_path.to_string_lossy().replace('\\', "/"),
+            "/data/dl/audio.m4a"
+        );
+
+        let win_tmpl = OutputTemplate::parse(r"C:\data\dl\audio.%(ext)s").unwrap();
+        let win_path = win_tmpl.render(&info, Some("m4a"), false, true);
+        let win_str = win_path.to_string_lossy();
+        assert!(
+            win_str.starts_with("C:\\") || win_str.starts_with("C:/"),
+            "got {win_str}"
+        );
+        assert!(win_str.ends_with("audio.m4a"), "got {win_str}");
     }
 
     proptest! {

@@ -206,6 +206,16 @@ pub struct MediaInfo {
     pub extractor_key: String,
     pub title: String,
     #[serde(default)]
+    pub track: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub creator: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub genres: Option<Vec<String>>,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub uploader: Option<String>,
@@ -223,6 +233,8 @@ pub struct MediaInfo {
     pub view_count: Option<u64>,
     #[serde(default)]
     pub like_count: Option<u64>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
     pub webpage_url: String,
     pub original_url: String,
     #[serde(default)]
@@ -246,6 +258,22 @@ pub struct PlaylistEntry {
     pub title: Option<String>,
     pub url: String,
     pub duration: Option<f64>,
+    #[serde(default)]
+    pub webpage_url: Option<String>,
+    #[serde(default)]
+    pub uploader: Option<String>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub thumbnails: Vec<Thumbnail>,
+    #[serde(default)]
+    pub genres: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -257,6 +285,8 @@ pub struct PlaylistInfo {
     #[serde(default)]
     pub uploader: Option<String>,
     pub webpage_url: String,
+    #[serde(default)]
+    pub playlist_count: Option<usize>,
     #[serde(default)]
     pub entries: Vec<PlaylistEntry>,
 }
