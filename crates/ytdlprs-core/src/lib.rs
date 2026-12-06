@@ -4,6 +4,7 @@ pub mod format_selector;
 pub mod format_sort;
 pub mod manifest;
 pub mod model;
+pub mod playlist;
 pub mod template;
 
 pub use archive::DownloadArchive;
@@ -14,4 +15,5 @@ pub use model::{
     Chapter, DownloadSelection, Format, MediaInfo, PlaylistEntry, PlaylistInfo, Protocol, Subtitle,
     Thumbnail,
 };
+pub use playlist::PlaylistItems;
 pub use template::{OutputTemplate, sanitize_filename};

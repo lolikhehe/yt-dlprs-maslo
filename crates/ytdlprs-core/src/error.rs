@@ -8,6 +8,9 @@ pub enum CoreError {
     #[error("invalid format sort specification: {0}")]
     InvalidFormatSort(String),
 
+    #[error("invalid playlist-items specification: {0}")]
+    InvalidPlaylistItems(String),
+
     #[error("no matching format found: {0}")]
     NoMatchingFormat(String),
 

@@ -26,22 +26,51 @@ pub enum ExtractResult {
     Playlist(Box<PlaylistInfo>),
 }
 
-pub trait JsChallengeSolver: Send + Sync {
-    fn decipher_signature(&self, _player_url: &str, _sig: &str) -> Option<String> {
-        None
-    }
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-    fn decipher_n_param(&self, _player_url: &str, n: &str) -> Option<String> {
-        Some(n.to_owned())
-    }
+pub trait JsChallengeSolver: Send + Sync {
+    fn decipher_signature<'a>(
+        &'a self,
+        player_url: &'a str,
+        sig: &'a str,
+        http: &'a HttpClient,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Option<String>>;
+
+    fn decipher_n_param<'a>(
+        &'a self,
+        player_url: &'a str,
+        n: &'a str,
+        http: &'a HttpClient,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Option<String>>;
 }
 
 #[derive(Debug, Default)]
 pub struct NoopJsSolver;
 
-impl JsChallengeSolver for NoopJsSolver {}
+impl JsChallengeSolver for NoopJsSolver {
+    fn decipher_signature<'a>(
+        &'a self,
+        _player_url: &'a str,
+        _sig: &'a str,
+        _http: &'a HttpClient,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
 
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+    fn decipher_n_param<'a>(
+        &'a self,
+        _player_url: &'a str,
+        n: &'a str,
+        _http: &'a HttpClient,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Option<String>> {
+        let out = n.to_owned();
+        Box::pin(async move { Some(out) })
+    }
+}
 
 pub trait Extractor: Send + Sync {
     fn name(&self) -> &'static str;

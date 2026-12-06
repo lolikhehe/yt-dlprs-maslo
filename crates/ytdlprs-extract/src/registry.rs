@@ -6,7 +6,10 @@ use url::Url;
 use ytdlprs_http::HttpClient;
 
 use crate::error::ExtractError;
-use crate::extractors::{GenericExtractor, YouTubeExtractor};
+use crate::extractors::{
+    GenericExtractor, RedditExtractor, SoundCloudExtractor, TwitchExtractor, VimeoExtractor,
+    YouTubeExtractor,
+};
 use crate::traits::{ExtractOptions, ExtractResult, Extractor, JsChallengeSolver, NoopJsSolver};
 
 pub struct ExtractorRegistry {
@@ -35,10 +38,24 @@ impl ExtractorRegistry {
 
     #[must_use]
     pub fn with_default_extractors() -> Self {
-        let mut reg = Self::new(Arc::new(NoopJsSolver));
+        Self::with_js_solver(Arc::new(NoopJsSolver))
+    }
+
+    #[must_use]
+    pub fn with_js_solver(js_solver: Arc<dyn JsChallengeSolver>) -> Self {
+        let mut reg = Self::new(js_solver);
         reg.register(Arc::new(YouTubeExtractor::new()));
+        reg.register(Arc::new(VimeoExtractor::new()));
+        reg.register(Arc::new(TwitchExtractor::new()));
+        reg.register(Arc::new(SoundCloudExtractor::new()));
+        reg.register(Arc::new(RedditExtractor::new()));
         reg.register(Arc::new(GenericExtractor::new()));
         reg
+    }
+
+    #[must_use]
+    pub fn list_extractor_names(&self) -> Vec<&'static str> {
+        self.extractors.iter().map(|e| e.name()).collect()
     }
 
     pub fn register(&mut self, extractor: Arc<dyn Extractor>) {
@@ -145,5 +162,41 @@ mod tests {
             .resolve(&Url::parse("https://example.org/video.mp4").unwrap())
             .unwrap();
         assert_eq!(gen_ext.name(), "generic");
+    }
+
+    #[test]
+    fn resolves_vimeo_twitch_soundcloud_reddit_and_lists_names() {
+        let reg = ExtractorRegistry::with_default_extractors();
+        let cases = [
+            ("https://vimeo.com/76979871", "vimeo"),
+            ("https://player.vimeo.com/video/76979871", "vimeo"),
+            ("https://clips.twitch.tv/EpicClip", "twitch"),
+            ("https://www.twitch.tv/videos/123456", "twitch"),
+            ("https://soundcloud.com/artist/track", "soundcloud"),
+            ("https://on.soundcloud.com/abc12", "soundcloud"),
+            (
+                "https://www.reddit.com/r/rust/comments/abc/title/",
+                "reddit",
+            ),
+            ("https://v.redd.it/vid123", "reddit"),
+            ("https://redd.it/abc123", "reddit"),
+        ];
+        for (raw, expected) in cases {
+            let ext = reg.resolve(&Url::parse(raw).unwrap()).unwrap();
+            assert_eq!(ext.name(), expected, "url: {raw}");
+        }
+
+        let names = reg.list_extractor_names();
+        assert_eq!(
+            names,
+            vec![
+                "youtube",
+                "vimeo",
+                "twitch",
+                "soundcloud",
+                "reddit",
+                "generic"
+            ]
+        );
     }
 }

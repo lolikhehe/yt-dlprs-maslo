@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use ytdlprs_core::manifest::dash::parse_dash_mpd;
 use ytdlprs_core::manifest::hls::{HlsPlaylist, parse_hls_playlist};
-use ytdlprs_core::{Format, MediaInfo, Protocol, Subtitle, Thumbnail};
+use ytdlprs_core::{Format, MediaInfo, PlaylistEntry, PlaylistInfo, Protocol, Subtitle, Thumbnail};
 use ytdlprs_http::HttpClient;
 
 use crate::error::ExtractError;
@@ -117,7 +117,7 @@ impl Extractor for YouTubeExtractor {
     }
 
     fn matches(&self, url: &Url) -> bool {
-        extract_video_id(url).is_some()
+        extract_video_id(url).is_some() || extract_playlist_id(url).is_some()
     }
 
     fn extract<'a>(
@@ -129,7 +129,31 @@ impl Extractor for YouTubeExtractor {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ExtractResult, ExtractError>> {
         Box::pin(async move {
-            let video_id = extract_video_id(url).ok_or_else(|| ExtractError::ExtractionFailed {
+            let playlist_id = extract_playlist_id(url);
+            let video_id_opt = extract_video_id(url);
+
+            // Handle playlist URLs (or watch+list when --no-playlist is off and list is not a mix)
+            if let Some(list_id) = playlist_id.as_deref() {
+                let is_explicit_playlist = url.path() == "/playlist" || video_id_opt.is_none();
+                let is_watch_playlist =
+                    video_id_opt.is_some() && !options.no_playlist && !list_id.starts_with("RD");
+                if is_explicit_playlist || is_watch_playlist {
+                    match extract_playlist(list_id, url.as_str(), http, options, cancel).await {
+                        Ok(pl) if !pl.entries.is_empty() => {
+                            return Ok(ExtractResult::Playlist(Box::new(pl)));
+                        }
+                        Ok(pl) => {
+                            if video_id_opt.is_none() {
+                                return Ok(ExtractResult::Playlist(Box::new(pl)));
+                            }
+                        }
+                        Err(_) if video_id_opt.is_some() => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+
+            let video_id = video_id_opt.ok_or_else(|| ExtractError::ExtractionFailed {
                 extractor: "youtube",
                 message: format!("could not extract YouTube video ID from '{url}'"),
             })?;
@@ -163,9 +187,12 @@ impl Extractor for YouTubeExtractor {
                             url.as_str(),
                             &resp,
                             Some(spec.user_agent),
-                            js_solver,
                         ) {
-                            Ok(mut info) => {
+                            Ok((mut info, ciphers)) => {
+                                resolve_js_challenges(
+                                    &mut info, &ciphers, None, http, options, js_solver, cancel,
+                                )
+                                .await;
                                 expand_manifests(&mut info, http, options, cancel).await;
                                 if info
                                     .formats
@@ -203,11 +230,26 @@ impl Extractor for YouTubeExtractor {
                 .get_text(&watch_url, &options.extra_headers, cancel)
                 .await
                 && let Some(player_json) = extract_initial_player_response(&html)
-                && let Ok(mut info) =
-                    parse_player_response(&video_id, url.as_str(), &player_json, None, js_solver)
+                && let Ok((mut info, ciphers)) =
+                    parse_player_response(&video_id, url.as_str(), &player_json, None)
             {
+                let player_js = extract_player_js_url(&html);
+                resolve_js_challenges(
+                    &mut info,
+                    &ciphers,
+                    player_js.as_deref(),
+                    http,
+                    options,
+                    js_solver,
+                    cancel,
+                )
+                .await;
                 expand_manifests(&mut info, http, options, cancel).await;
-                if !info.formats.is_empty() {
+                if info
+                    .formats
+                    .iter()
+                    .any(|f| !f.needs_decipher && !f.url.is_empty())
+                {
                     return Ok(ExtractResult::Video(Box::new(info)));
                 }
                 if best_info.is_none() {
@@ -378,8 +420,7 @@ pub fn parse_player_response(
     original_url: &str,
     root: &Value,
     client_ua: Option<&str>,
-    js_solver: &Arc<dyn JsChallengeSolver>,
-) -> Result<MediaInfo, ExtractError> {
+) -> Result<(MediaInfo, Vec<(usize, String)>), ExtractError> {
     if let Some(playability) = root.get("playabilityStatus") {
         let status = playability
             .get("status")
@@ -468,12 +509,17 @@ pub fn parse_player_response(
     }
 
     let mut formats = Vec::new();
+    let mut pending_ciphers: Vec<(usize, String)> = Vec::new();
     if let Some(streaming) = root.get("streamingData") {
         for key in ["formats", "adaptiveFormats"] {
             if let Some(arr) = streaming.get(key).and_then(Value::as_array) {
                 for item in arr {
-                    if let Some(fmt) = parse_youtube_format(item, &http_headers, js_solver) {
+                    if let Some((fmt, raw_cipher)) = parse_youtube_format(item, &http_headers) {
+                        let idx = formats.len();
                         formats.push(fmt);
+                        if let Some(c) = raw_cipher {
+                            pending_ciphers.push((idx, c));
+                        }
                     }
                 }
             }
@@ -537,49 +583,53 @@ pub fn parse_player_response(
         }
     }
 
-    Ok(MediaInfo {
-        id: video_id.to_owned(),
-        extractor: "youtube".into(),
-        extractor_key: "Youtube".into(),
-        title,
-        description,
-        uploader: uploader.clone(),
-        uploader_id: channel_id.clone(),
-        channel: uploader,
-        channel_id,
-        duration,
-        upload_date,
-        view_count,
-        like_count: None,
-        webpage_url: format!("https://www.youtube.com/watch?v={video_id}"),
-        original_url: original_url.to_owned(),
-        is_live,
-        ext: "mp4".into(),
-        formats,
-        thumbnails,
-        subtitles,
-        chapters: Vec::new(),
-        http_headers,
-    })
+    Ok((
+        MediaInfo {
+            id: video_id.to_owned(),
+            extractor: "youtube".into(),
+            extractor_key: "Youtube".into(),
+            title,
+            description,
+            uploader: uploader.clone(),
+            uploader_id: channel_id.clone(),
+            channel: uploader,
+            channel_id,
+            duration,
+            upload_date,
+            view_count,
+            like_count: None,
+            webpage_url: format!("https://www.youtube.com/watch?v={video_id}"),
+            original_url: original_url.to_owned(),
+            is_live,
+            ext: "mp4".into(),
+            formats,
+            thumbnails,
+            subtitles,
+            chapters: Vec::new(),
+            http_headers,
+        },
+        pending_ciphers,
+    ))
 }
 
 fn parse_youtube_format(
     item: &Value,
     http_headers: &BTreeMap<String, String>,
-    js_solver: &Arc<dyn JsChallengeSolver>,
-) -> Option<Format> {
+) -> Option<(Format, Option<String>)> {
     let itag = item.get("itag").and_then(Value::as_u64)?;
     let mime_raw = item.get("mimeType").and_then(Value::as_str).unwrap_or("");
     let (ext, vcodec, acodec) = parse_mime_type(mime_raw);
 
-    let (url, needs_decipher) = if let Some(u) = item.get("url").and_then(Value::as_str) {
-        (u.to_owned(), false)
+    let (url, needs_decipher, raw_cipher) = if let Some(u) = item.get("url").and_then(Value::as_str)
+    {
+        (u.to_owned(), false, None)
     } else {
         let cipher = item
             .get("signatureCipher")
             .or_else(|| item.get("cipher"))
             .and_then(Value::as_str)?;
-        parse_signature_cipher(cipher, js_solver)?
+        let base = extract_cipher_base_url(cipher)?;
+        (base, true, Some(cipher.to_owned()))
     };
 
     let width = item.get("width").and_then(Value::as_u64).map(|v| v as u32);
@@ -615,55 +665,313 @@ fn parse_youtube_format(
     let has_v = vcodec.as_deref().is_some_and(|v| v != "none") || width.is_some();
     let has_a = acodec.as_deref().is_some_and(|a| a != "none") || asr.is_some();
 
-    Some(Format {
-        format_id: itag.to_string(),
-        format_note: quality_label,
-        ext,
-        url,
-        protocol: Protocol::Http,
-        width,
-        height,
-        fps,
-        vcodec,
-        acodec,
-        tbr,
-        vbr: if has_v && !has_a { tbr } else { None },
-        abr: if !has_v && has_a { tbr } else { None },
-        asr,
-        filesize,
-        language,
-        http_headers: http_headers.clone(),
-        needs_decipher,
-        ..Default::default()
-    })
+    Some((
+        Format {
+            format_id: itag.to_string(),
+            format_note: quality_label,
+            ext,
+            url,
+            protocol: Protocol::Http,
+            width,
+            height,
+            fps,
+            vcodec,
+            acodec,
+            tbr,
+            vbr: if has_v && !has_a { tbr } else { None },
+            abr: if !has_v && has_a { tbr } else { None },
+            asr,
+            filesize,
+            language,
+            http_headers: http_headers.clone(),
+            needs_decipher,
+            ..Default::default()
+        },
+        raw_cipher,
+    ))
 }
 
-fn parse_signature_cipher(
-    cipher: &str,
-    js_solver: &Arc<dyn JsChallengeSolver>,
-) -> Option<(String, bool)> {
-    let mut base_url: Option<String> = None;
-    let mut sp = "signature".to_owned();
-    let mut sig: Option<String> = None;
-
+fn extract_cipher_base_url(cipher: &str) -> Option<String> {
     for (k, v) in url::form_urlencoded::parse(cipher.as_bytes()) {
-        match k.as_ref() {
-            "url" => base_url = Some(v.into_owned()),
-            "sp" => sp = v.into_owned(),
-            "s" => sig = Some(v.into_owned()),
-            _ => {}
+        if k == "url" {
+            return Some(v.into_owned());
+        }
+    }
+    None
+}
+
+async fn resolve_js_challenges(
+    info: &mut MediaInfo,
+    ciphers: &[(usize, String)],
+    initial_player_js: Option<&str>,
+    http: &HttpClient,
+    options: &ExtractOptions,
+    js_solver: &Arc<dyn JsChallengeSolver>,
+    cancel: &CancellationToken,
+) {
+    let has_n_params = info
+        .formats
+        .iter()
+        .any(|f| !f.needs_decipher && extract_n_query_param(&f.url).is_some());
+    if ciphers.is_empty() && !has_n_params {
+        return;
+    }
+
+    let mut player_url_owned = initial_player_js.map(str::to_owned);
+    if player_url_owned.is_none() {
+        let watch_url = format!(
+            "https://www.youtube.com/watch?v={}&bpctr=9999999999&has_verified=1",
+            info.id
+        );
+        if let Ok(html) = http
+            .get_text(&watch_url, &options.extra_headers, cancel)
+            .await
+        {
+            player_url_owned = extract_player_js_url(&html);
         }
     }
 
-    let base = base_url?;
-    if let Some(raw_sig) = sig {
-        if let Some(deciphered) = js_solver.decipher_signature("", &raw_sig) {
-            let sep = if base.contains('?') { '&' } else { '?' };
-            return Some((format!("{base}{sep}{sp}={deciphered}"), false));
-        }
-        return Some((base, true));
+    let player_url = player_url_owned.as_deref().unwrap_or("");
+    if player_url.is_empty() {
+        return;
     }
-    Some((base, false))
+
+    for (idx, cipher) in ciphers {
+        let mut base_url: Option<String> = None;
+        let mut sp = "signature".to_owned();
+        let mut sig: Option<String> = None;
+        for (k, v) in url::form_urlencoded::parse(cipher.as_bytes()) {
+            match k.as_ref() {
+                "url" => base_url = Some(v.into_owned()),
+                "sp" => sp = v.into_owned(),
+                "s" => sig = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        if let (Some(base), Some(raw_sig)) = (base_url, sig)
+            && let Some(deciphered) = js_solver
+                .decipher_signature(player_url, &raw_sig, http, cancel)
+                .await
+        {
+            let sep = if base.contains('?') { '&' } else { '?' };
+            if let Some(fmt) = info.formats.get_mut(*idx) {
+                fmt.url = format!("{base}{sep}{sp}={deciphered}");
+                fmt.needs_decipher = false;
+            }
+        }
+    }
+
+    for fmt in &mut info.formats {
+        if fmt.needs_decipher {
+            continue;
+        }
+        if let Some(n_val) = extract_n_query_param(&fmt.url)
+            && let Some(solved) = js_solver
+                .decipher_n_param(player_url, &n_val, http, cancel)
+                .await
+            && solved != n_val
+        {
+            fmt.url = replace_query_param(&fmt.url, "n", &solved);
+        }
+    }
+}
+
+fn extract_n_query_param(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "n")
+        .map(|(_, v)| v.into_owned())
+}
+
+fn replace_query_param(raw_url: &str, key: &str, new_val: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw_url) else {
+        return raw_url.to_owned();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            if k == key {
+                (k.into_owned(), new_val.to_owned())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+fn extract_player_js_url(html: &str) -> Option<String> {
+    static JS_URL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = JS_URL_RE.get_or_init(|| {
+        Regex::new(r#""(?:jsUrl|PLAYER_JS_URL)"\s*:\s*"([^"]+/base\.js)""#).expect("valid regex")
+    });
+    re.captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().replace("\\/", "/"))
+}
+
+#[must_use]
+pub fn extract_playlist_id(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let stripped = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("m."))
+        .unwrap_or(&host);
+    if (stripped == "youtube.com" || stripped.ends_with(".youtube.com"))
+        && let Some((_, list)) = url.query_pairs().find(|(k, _)| k == "list")
+    {
+        let trimmed = list.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+async fn extract_playlist(
+    list_id: &str,
+    original_url: &str,
+    http: &HttpClient,
+    options: &ExtractOptions,
+    cancel: &CancellationToken,
+) -> Result<PlaylistInfo, ExtractError> {
+    let body = json!({
+        "browseId": format!("VL{list_id}"),
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20260708.00.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+    let mut headers = options.extra_headers.clone();
+    headers.insert("X-YouTube-Client-Name".into(), "1".into());
+    headers.insert("X-YouTube-Client-Version".into(), "2.20260708.00.00".into());
+    headers.insert("Origin".into(), "https://www.youtube.com".into());
+
+    if let Ok(json) = http
+        .post_json::<_, Value>(
+            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+            &body,
+            &headers,
+            cancel,
+        )
+        .await
+    {
+        let pl = parse_playlist_browse_response(list_id, original_url, &json);
+        if !pl.entries.is_empty() {
+            return Ok(pl);
+        }
+    }
+
+    let pl_url = format!("https://www.youtube.com/playlist?list={list_id}");
+    let html = http
+        .get_text(&pl_url, &options.extra_headers, cancel)
+        .await?;
+    let data = extract_initial_data(&html).ok_or_else(|| ExtractError::ExtractionFailed {
+        extractor: "youtube",
+        message: format!("could not extract YouTube playlist data for '{list_id}'"),
+    })?;
+    Ok(parse_playlist_browse_response(list_id, original_url, &data))
+}
+
+#[must_use]
+pub fn extract_initial_data(html: &str) -> Option<Value> {
+    for marker in ["var ytInitialData = ", "window[\"ytInitialData\"] = "] {
+        if let Some(idx) = html.find(marker) {
+            let start = idx + marker.len();
+            if let Some(json_slice) = slice_balanced_json(&html[start..])
+                && let Ok(val) = serde_json::from_str::<Value>(json_slice)
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+#[must_use]
+pub fn parse_playlist_browse_response(
+    list_id: &str,
+    original_url: &str,
+    root: &Value,
+) -> PlaylistInfo {
+    let title = root
+        .pointer("/metadata/playlistMetadataRenderer/title")
+        .or_else(|| root.pointer("/header/playlistHeaderRenderer/title/simpleText"))
+        .and_then(Value::as_str)
+        .unwrap_or(list_id)
+        .to_owned();
+
+    let uploader = root
+        .pointer("/header/playlistHeaderRenderer/ownerText/runs/0/text")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let mut entries = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    collect_playlist_renderers(root, &mut entries, &mut seen_ids);
+
+    PlaylistInfo {
+        id: list_id.to_owned(),
+        extractor: "youtube".into(),
+        extractor_key: "Youtube".into(),
+        title,
+        uploader,
+        webpage_url: original_url.to_owned(),
+        entries,
+    }
+}
+
+fn collect_playlist_renderers(
+    val: &Value,
+    entries: &mut Vec<PlaylistEntry>,
+    seen_ids: &mut std::collections::HashSet<String>,
+) {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_playlist_renderers(item, entries, seen_ids);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("playlistVideoRenderer")
+                && let Some(vid) = renderer.get("videoId").and_then(Value::as_str)
+                && seen_ids.insert(vid.to_owned())
+            {
+                let title = renderer
+                    .pointer("/title/runs/0/text")
+                    .or_else(|| renderer.pointer("/title/simpleText"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let duration = renderer
+                    .get("lengthSeconds")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<f64>().ok());
+                entries.push(PlaylistEntry {
+                    id: vid.to_owned(),
+                    title,
+                    url: format!("https://www.youtube.com/watch?v={vid}"),
+                    duration,
+                });
+                return;
+            }
+            for child in map.values() {
+                collect_playlist_renderers(child, entries, seen_ids);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn parse_mime_type(mime: &str) -> (String, Option<String>, Option<String>) {
@@ -891,15 +1199,15 @@ mod tests {
             }
         });
 
-        let solver: Arc<dyn JsChallengeSolver> = Arc::new(NoopJsSolver);
-        let info = parse_player_response(
+        let (info, ciphers) = parse_player_response(
             "dQw4w9WgXcQ",
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             &fixture,
             Some("TestUA"),
-            &solver,
         )
         .unwrap();
+        assert_eq!(ciphers, []);
+        let _ = NoopJsSolver;
 
         assert_eq!(info.title, "Test Video Title");
         assert_eq!(info.duration, Some(213.0));
@@ -916,5 +1224,70 @@ mod tests {
         let html = r#"<html><script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Brace {Test}"}};</script></html>"#;
         let val = extract_initial_player_response(html).unwrap();
         assert_eq!(val["videoDetails"]["title"], "Brace {Test}");
+    }
+
+    #[test]
+    fn parses_youtube_playlist_browse_fixture() {
+        let fixture = serde_json::json!({
+            "metadata": {
+                "playlistMetadataRenderer": { "title": "My Rust Playlist" }
+            },
+            "header": {
+                "playlistHeaderRenderer": {
+                    "ownerText": { "runs": [{ "text": "ChannelOwner" }] }
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "playlistVideoListRenderer": {
+                                    "contents": [
+                                        {
+                                            "playlistVideoRenderer": {
+                                                "videoId": "dQw4w9WgXcQ",
+                                                "title": { "runs": [{ "text": "First Video" }] },
+                                                "lengthSeconds": "213"
+                                            }
+                                        },
+                                        {
+                                            "playlistVideoRenderer": {
+                                                "videoId": "9bZkp7q19f0",
+                                                "title": { "simpleText": "Second Video" },
+                                                "lengthSeconds": "252"
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let pl = parse_playlist_browse_response(
+            "PL12345",
+            "https://www.youtube.com/playlist?list=PL12345",
+            &fixture,
+        );
+        assert_eq!(pl.title, "My Rust Playlist");
+        assert_eq!(pl.uploader.as_deref(), Some("ChannelOwner"));
+        assert_eq!(pl.entries.len(), 2);
+        assert_eq!(pl.entries[0].id, "dQw4w9WgXcQ");
+        assert_eq!(
+            pl.entries[1].url,
+            "https://www.youtube.com/watch?v=9bZkp7q19f0"
+        );
+    }
+
+    #[test]
+    fn rewrites_n_query_param_cleanly() {
+        let u = "https://rr1.googlevideo.com/videoplayback?itag=18&n=oldN&ratebypass=yes";
+        assert_eq!(extract_n_query_param(u).as_deref(), Some("oldN"));
+        let replaced = replace_query_param(u, "n", "newN");
+        assert!(replaced.contains("n=newN"));
+        assert!(!replaced.contains("oldN"));
     }
 }
