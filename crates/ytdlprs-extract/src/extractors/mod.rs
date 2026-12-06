@@ -1,14 +1,22 @@
+pub mod dailymotion;
 pub mod generic;
+pub mod instagram;
 pub mod manifest_util;
 pub mod reddit;
 pub mod soundcloud;
+pub mod tiktok;
 pub mod twitch;
+pub mod twitter;
 pub mod vimeo;
 pub mod youtube;
 
+pub use dailymotion::DailymotionExtractor;
 pub use generic::GenericExtractor;
+pub use instagram::InstagramExtractor;
 pub use reddit::RedditExtractor;
 pub use soundcloud::SoundCloudExtractor;
+pub use tiktok::TikTokExtractor;
 pub use twitch::TwitchExtractor;
+pub use twitter::TwitterExtractor;
 pub use vimeo::VimeoExtractor;
 pub use youtube::YouTubeExtractor;

@@ -317,7 +317,29 @@ async fn fetch_innertube_player(
     );
     headers.insert("Origin".into(), "https://www.youtube.com".to_owned());
 
+    if let Some(sapisid) = http
+        .cookie_value("https://www.youtube.com", "SAPISID")
+        .or_else(|| http.cookie_value("https://www.youtube.com", "__Secure-3PAPISID"))
+    {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        headers.insert(
+            "Authorization".into(),
+            compute_sapisidhash("https://www.youtube.com", &sapisid, ts),
+        );
+        headers.insert("X-Origin".into(), "https://www.youtube.com".to_owned());
+    }
+
     Ok(http.post_json(endpoint, &body, &headers, cancel).await?)
+}
+
+#[must_use]
+pub fn compute_sapisidhash(origin: &str, sapisid: &str, timestamp_secs: u64) -> String {
+    let input = format!("{timestamp_secs} {sapisid} {origin}");
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes());
+    let hex_digest = hex::encode(digest.as_ref());
+    format!("SAPISIDHASH {timestamp_secs}_{hex_digest}")
 }
 
 async fn expand_manifests(
@@ -1289,5 +1311,12 @@ mod tests {
         let replaced = replace_query_param(u, "n", "newN");
         assert!(replaced.contains("n=newN"));
         assert!(!replaced.contains("oldN"));
+    }
+
+    #[test]
+    fn computes_deterministic_sapisidhash() {
+        let auth = compute_sapisidhash("https://www.youtube.com", "my_sapisid", 1_700_000_000);
+        assert!(auth.starts_with("SAPISIDHASH 1700000000_"));
+        assert_eq!(auth.len(), "SAPISIDHASH 1700000000_".len() + 40);
     }
 }

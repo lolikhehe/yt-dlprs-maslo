@@ -7,7 +7,8 @@ use ytdlprs_http::HttpClient;
 
 use crate::error::ExtractError;
 use crate::extractors::{
-    GenericExtractor, RedditExtractor, SoundCloudExtractor, TwitchExtractor, VimeoExtractor,
+    DailymotionExtractor, GenericExtractor, InstagramExtractor, RedditExtractor,
+    SoundCloudExtractor, TikTokExtractor, TwitchExtractor, TwitterExtractor, VimeoExtractor,
     YouTubeExtractor,
 };
 use crate::traits::{ExtractOptions, ExtractResult, Extractor, JsChallengeSolver, NoopJsSolver};
@@ -49,6 +50,10 @@ impl ExtractorRegistry {
         reg.register(Arc::new(TwitchExtractor::new()));
         reg.register(Arc::new(SoundCloudExtractor::new()));
         reg.register(Arc::new(RedditExtractor::new()));
+        reg.register(Arc::new(TikTokExtractor::new()));
+        reg.register(Arc::new(InstagramExtractor::new()));
+        reg.register(Arc::new(TwitterExtractor::new()));
+        reg.register(Arc::new(DailymotionExtractor::new()));
         reg.register(Arc::new(GenericExtractor::new()));
         reg
     }
@@ -180,6 +185,19 @@ mod tests {
             ),
             ("https://v.redd.it/vid123", "reddit"),
             ("https://redd.it/abc123", "reddit"),
+            ("https://www.tiktok.com/@user/video/1234567890", "tiktok"),
+            ("https://vm.tiktok.com/ZMeAbCdEf/", "tiktok"),
+            ("https://www.instagram.com/reel/C5xyz123AbC/", "instagram"),
+            (
+                "https://x.com/rustlang/status/1800000000000000000",
+                "twitter",
+            ),
+            (
+                "https://twitter.com/rustlang/status/1800000000000000000",
+                "twitter",
+            ),
+            ("https://www.dailymotion.com/video/x8abc12", "dailymotion"),
+            ("https://dai.ly/x8abc12", "dailymotion"),
         ];
         for (raw, expected) in cases {
             let ext = reg.resolve(&Url::parse(raw).unwrap()).unwrap();
@@ -195,6 +213,10 @@ mod tests {
                 "twitch",
                 "soundcloud",
                 "reddit",
+                "tiktok",
+                "instagram",
+                "twitter",
+                "dailymotion",
                 "generic"
             ]
         );
