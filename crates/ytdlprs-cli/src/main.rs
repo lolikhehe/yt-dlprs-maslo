@@ -93,6 +93,8 @@ async fn run(args: Args) -> Result<(), String> {
     }
 
     let rate_limit_bytes_per_sec = args.limit_rate.as_deref().map(parse_rate).transpose()?;
+    let max_filesize = args.max_filesize.as_deref().map(parse_rate).transpose()?;
+    let ffmpeg_extra_args = parse_postprocessor_args(&args.postprocessor_arguments);
 
     let mut default_headers = BTreeMap::new();
     if let Some(referer) = &args.referer {
@@ -152,6 +154,7 @@ async fn run(args: Args) -> Result<(), String> {
         retries: args.retries,
         fragment_retries: args.fragment_retries,
         overwrite,
+        max_filesize,
     };
 
     let engine = DownloadEngine::new(http.clone(), dl_config);
@@ -189,17 +192,30 @@ async fn run(args: Args) -> Result<(), String> {
             break;
         }
 
-        let extracted = registry
+        let extracted = match registry
             .extract_url(&url, &http, &extract_opts, &cancel)
             .await
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(res) => res,
+            Err(err) if args.ignore_errors => {
+                if !args.quiet {
+                    eprintln!("ERROR: {err}");
+                }
+                continue;
+            }
+            Err(err) => return Err(err.to_string()),
+        };
 
         match extracted {
             ExtractResult::Video(info) => {
-                process_video(
+                let res = run_video_with_youtube_403_fallback(
                     *info,
+                    &url,
+                    &registry,
+                    &extract_opts,
                     &args,
                     ffmpeg.as_ref(),
+                    &ffmpeg_extra_args,
                     sort_spec.as_ref(),
                     &template,
                     &http,
@@ -208,10 +224,21 @@ async fn run(args: Args) -> Result<(), String> {
                     archive.as_mut(),
                     &cancel,
                 )
-                .await?;
-                completed_count += 1;
+                .await;
+                match res {
+                    Ok(()) => completed_count += 1,
+                    Err(e) if args.ignore_errors => {
+                        if !args.quiet {
+                            eprintln!("ERROR: {e}");
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            ExtractResult::Playlist(pl) => {
+            ExtractResult::Playlist(mut pl) => {
+                if let Some(end) = args.playlist_end {
+                    pl.entries.truncate(end);
+                }
                 let selected_entries: Vec<_> = if let Some(ref pi) = playlist_items {
                     pi.select_indices(pl.entries.len())
                         .into_iter()
@@ -220,17 +247,64 @@ async fn run(args: Args) -> Result<(), String> {
                 } else {
                     pl.entries
                 };
+                pl.entries = selected_entries;
+                pl.playlist_count = Some(pl.entries.len());
 
-                if !args.quiet {
+                if args.dump_single_json {
+                    let json = serde_json::to_string(&pl).map_err(|e| e.to_string())?;
+                    println!("{json}");
+                    continue;
+                }
+
+                if pl.entries.is_empty()
+                    && args.write_info_json
+                    && !args.flat_playlist
+                    && !args.simulate
+                    && !args.skip_download
+                {
+                    let stub_info = MediaInfo {
+                        id: pl.id.clone(),
+                        extractor: pl.extractor.clone(),
+                        extractor_key: pl.extractor_key.clone(),
+                        title: pl.title.clone(),
+                        webpage_url: pl.webpage_url.clone(),
+                        original_url: pl.webpage_url.clone(),
+                        ext: "m4a".into(),
+                        ..Default::default()
+                    };
+                    let rel = template.render(
+                        &stub_info,
+                        Some("m4a"),
+                        args.restrict_filenames,
+                        args.windows_filenames,
+                    );
+                    let dest = match &args.paths {
+                        Some(base) => base.join(&rel),
+                        None => rel,
+                    };
+                    let info_path = replace_or_append_ext(&dest, "info.json");
+                    if let Some(parent) = info_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    let json = serde_json::to_vec_pretty(&pl).map_err(|e| e.to_string())?;
+                    tokio::fs::write(&info_path, json)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+
+                if !args.quiet && !args.flat_playlist {
                     eprintln!(
                         "[playlist] {}: {} entries (selected {})",
                         pl.title,
-                        selected_entries.len(),
-                        selected_entries.len()
+                        pl.entries.len(),
+                        pl.entries.len()
                     );
                 }
 
-                for entry in selected_entries {
+                for entry in pl.entries {
                     if cancel.is_cancelled() {
                         return Err("interrupted by user".to_owned());
                     }
@@ -259,15 +333,28 @@ async fn run(args: Args) -> Result<(), String> {
                         continue;
                     }
 
-                    let item = registry
+                    let item = match registry
                         .extract_url(&entry.url, &http, &extract_opts, &cancel)
                         .await
-                        .map_err(|e| e.to_string())?;
+                    {
+                        Ok(res) => res,
+                        Err(e) if args.ignore_errors => {
+                            if !args.quiet {
+                                eprintln!("ERROR: {e}");
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    };
                     if let ExtractResult::Video(info) = item {
-                        process_video(
+                        let res = run_video_with_youtube_403_fallback(
                             *info,
+                            &entry.url,
+                            &registry,
+                            &extract_opts,
                             &args,
                             ffmpeg.as_ref(),
+                            &ffmpeg_extra_args,
                             sort_spec.as_ref(),
                             &template,
                             &http,
@@ -276,8 +363,16 @@ async fn run(args: Args) -> Result<(), String> {
                             archive.as_mut(),
                             &cancel,
                         )
-                        .await?;
-                        completed_count += 1;
+                        .await;
+                        match res {
+                            Ok(()) => completed_count += 1,
+                            Err(e) if args.ignore_errors => {
+                                if !args.quiet {
+                                    eprintln!("ERROR: {e}");
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
             }
@@ -288,10 +383,85 @@ async fn run(args: Args) -> Result<(), String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_video_with_youtube_403_fallback(
+    info: MediaInfo,
+    url: &str,
+    registry: &ExtractorRegistry,
+    extract_opts: &ExtractOptions,
+    args: &Args,
+    ffmpeg: Option<&Ffmpeg>,
+    ffmpeg_extra_args: &[String],
+    sort_spec: Option<&FormatSortSpec>,
+    template: &OutputTemplate,
+    http: &HttpClient,
+    engine: &DownloadEngine,
+    progress_cb: Option<&ytdlprs_download::ProgressCallback>,
+    archive: Option<&mut DownloadArchive>,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let is_youtube = info.extractor == "youtube";
+    // Re-borrow archive safely via Option::take() or re-extraction fallback:
+    let mut archive_slot = archive;
+    let first_res = process_video(
+        info,
+        args,
+        ffmpeg,
+        ffmpeg_extra_args,
+        sort_spec,
+        template,
+        http,
+        engine,
+        progress_cb,
+        archive_slot.as_deref_mut(),
+        cancel,
+    )
+    .await;
+
+    match first_res {
+        Ok(()) => Ok(()),
+        Err(err)
+            if is_youtube
+                && extract_opts.youtube_clients.is_empty()
+                && err.contains("HTTP status 403") =>
+        {
+            if !args.quiet && !args.no_warnings {
+                eprintln!("WARNING: YouTube CDN returned 403; retrying with fallback client");
+            }
+            let mut fallback_opts = extract_opts.clone();
+            fallback_opts.youtube_clients =
+                vec!["android".into(), "ios".into(), "tv".into(), "web".into()];
+            let retry_res = registry
+                .extract_url(url, http, &fallback_opts, cancel)
+                .await
+                .map_err(|e| e.to_string())?;
+            let ExtractResult::Video(fallback_info) = retry_res else {
+                return Err(err);
+            };
+            process_video(
+                *fallback_info,
+                args,
+                ffmpeg,
+                ffmpeg_extra_args,
+                sort_spec,
+                template,
+                http,
+                engine,
+                progress_cb,
+                archive_slot,
+                cancel,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn process_video(
     mut info: MediaInfo,
     args: &Args,
     ffmpeg: Option<&Ffmpeg>,
+    ffmpeg_extra_args: &[String],
     sort_spec: Option<&FormatSortSpec>,
     template: &OutputTemplate,
     http: &HttpClient,
@@ -319,7 +489,7 @@ async fn process_video(
         return Ok(());
     }
 
-    if args.dump_json {
+    if args.dump_json || args.dump_single_json {
         let json = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
         println!("{json}");
         return Ok(());
@@ -329,13 +499,20 @@ async fn process_video(
         println!("{}", info.title);
     }
 
+    let skip_dl = args.simulate || args.skip_download;
     let use_native_mux = !args.no_pure_rust_mux;
     let selector_str = if let Some(explicit) = &args.format {
         explicit.as_str()
     } else if ffmpeg.is_some() || use_native_mux {
         "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=webm]+ba[ext=webm]/b/bv*+ba"
     } else {
-        if !args.quiet && !args.simulate && !args.get_url && !args.get_title && !args.get_filename {
+        if !args.quiet
+            && !args.no_warnings
+            && !skip_dl
+            && !args.get_url
+            && !args.get_title
+            && !args.get_filename
+        {
             eprintln!(
                 "WARNING: ffmpeg not found and pure-Rust mux disabled; falling back to single-file best format"
             );
@@ -362,12 +539,6 @@ async fn process_video(
         }
     }
 
-    if let Some(print_tmpl) = &args.print_template {
-        let tmpl = OutputTemplate::parse(print_tmpl).map_err(|e| e.to_string())?;
-        let rendered = tmpl.render(&info, None, args.restrict_filenames, args.windows_filenames);
-        println!("{}", rendered.display());
-    }
-
     for selection in selections {
         let target_ext = resolve_output_ext(&selection, args);
         let rel_path = template.render(
@@ -385,13 +556,25 @@ async fn process_video(
             println!("{}", dest_path.display());
         }
 
-        if args.simulate
-            || args.get_url
-            || args.get_title
-            || args.get_filename
-            || args.print_template.is_some()
-        {
+        if skip_dl || args.get_url || args.get_title || args.get_filename {
+            print_expressions(&args.print_templates, &info, &dest_path)?;
             continue;
+        }
+
+        if let Some(limit) = engine.config().max_filesize {
+            let known_total = match &selection {
+                DownloadSelection::Single(f) => f.effective_filesize(),
+                DownloadSelection::Merge { video, audio } => video
+                    .effective_filesize()
+                    .and_then(|v| audio.effective_filesize().map(|a| v + a)),
+            };
+            if let Some(actual) = known_total
+                && actual > limit
+            {
+                return Err(format!(
+                    "file is larger than max-filesize ({actual} bytes > {limit} bytes)"
+                ));
+            }
         }
 
         if !args.quiet && !args.progress_json {
@@ -429,9 +612,14 @@ async fn process_video(
                     let ff = ffmpeg.ok_or_else(|| {
                         "merging these separate video and audio formats requires ffmpeg (install ffmpeg or pass --ffmpeg-location)".to_owned()
                     })?;
-                    ff.merge_streams(&video_path, &audio_path, &final_path)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    ff.merge_streams_with_args(
+                        &video_path,
+                        &audio_path,
+                        &final_path,
+                        ffmpeg_extra_args,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
                 }
                 let _ = tokio::fs::remove_file(&video_path).await;
                 let _ = tokio::fs::remove_file(&audio_path).await;
@@ -443,7 +631,7 @@ async fn process_video(
             let ff = ffmpeg.ok_or_else(|| "--remux-video requires ffmpeg".to_owned())?;
             let remuxed = produced_path.with_extension(remux_ext);
             if remuxed != produced_path {
-                ff.remux(&produced_path, &remuxed)
+                ff.remux_with_args(&produced_path, &remuxed, ffmpeg_extra_args)
                     .await
                     .map_err(|e| e.to_string())?;
                 let _ = tokio::fs::remove_file(&produced_path).await;
@@ -459,21 +647,38 @@ async fn process_video(
                 args.audio_format.as_str()
             };
             let audio_out = produced_path.with_extension(out_ext);
-            ff.extract_audio(
-                &produced_path,
-                &audio_out,
-                &args.audio_format,
-                &args.audio_quality,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            if audio_out != produced_path {
+            if audio_out == produced_path {
+                let tmp_in = produced_path.with_extension(format!("pre_extract.{out_ext}"));
+                tokio::fs::rename(&produced_path, &tmp_in)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                ff.extract_audio_with_args(
+                    &tmp_in,
+                    &audio_out,
+                    &args.audio_format,
+                    &args.audio_quality,
+                    ffmpeg_extra_args,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                let _ = tokio::fs::remove_file(&tmp_in).await;
+            } else {
+                ff.extract_audio_with_args(
+                    &produced_path,
+                    &audio_out,
+                    &args.audio_format,
+                    &args.audio_quality,
+                    ffmpeg_extra_args,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 let _ = tokio::fs::remove_file(&produced_path).await;
-                produced_path = audio_out;
             }
+            produced_path = audio_out;
         }
 
         write_sidecars(&info, &produced_path, args, http, cancel).await?;
+        print_expressions(&args.print_templates, &info, &produced_path)?;
 
         if let Some(arch) = archive.as_deref_mut() {
             arch.record(&info.extractor, &info.id)
@@ -482,6 +687,74 @@ async fn process_video(
     }
 
     Ok(())
+}
+
+fn print_expressions(
+    templates: &[String],
+    info: &MediaInfo,
+    filepath: &Path,
+) -> Result<(), String> {
+    for raw in templates {
+        let expr = strip_print_when_prefix(raw.trim());
+        let out = if expr.eq_ignore_ascii_case("filepath") || expr.eq_ignore_ascii_case("filename")
+        {
+            filepath.display().to_string()
+        } else if expr.contains("%(filepath)s") || expr.contains("%(filename)s") {
+            let fp = filepath.display().to_string();
+            let replaced = expr
+                .replace("%(filepath)s", &fp)
+                .replace("%(filename)s", &fp);
+            let tmpl = OutputTemplate::parse(&replaced).map_err(|e| e.to_string())?;
+            tmpl.render(info, None, false, false).display().to_string()
+        } else {
+            let tmpl = OutputTemplate::parse(expr).map_err(|e| e.to_string())?;
+            tmpl.render(info, None, false, false).display().to_string()
+        };
+        println!("{out}");
+    }
+    Ok(())
+}
+
+fn strip_print_when_prefix(raw: &str) -> &str {
+    for prefix in [
+        "after_move:",
+        "post_process:",
+        "before_dl:",
+        "pre_process:",
+        "after_filter:",
+        "after_video:",
+        "video:",
+        "playlist:",
+    ] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    raw
+}
+
+fn parse_postprocessor_args(raw_list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw_list {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = if let Some((target, rest)) = trimmed.split_once(':') {
+            let target_lower = target.trim().to_ascii_lowercase();
+            if target_lower == "ffmpeg" || target_lower.starts_with("ffmpeg+") {
+                rest
+            } else {
+                continue;
+            }
+        } else {
+            trimmed
+        };
+        for tok in body.split_whitespace() {
+            out.push(tok.to_owned());
+        }
+    }
+    out
 }
 
 async fn write_sidecars(

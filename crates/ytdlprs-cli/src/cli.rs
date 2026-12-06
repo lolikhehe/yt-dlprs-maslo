@@ -38,9 +38,17 @@ pub struct Args {
     #[arg(short = 'j', long = "dump-json")]
     pub dump_json: bool,
 
+    /// Simulate and print single JSON object for video/playlist
+    #[arg(short = 'J', long = "dump-single-json")]
+    pub dump_single_json: bool,
+
     /// Do not download the video and do not write anything to disk
     #[arg(short = 's', long = "simulate")]
     pub simulate: bool,
+
+    /// Do not download the video (but allow writing metadata/info files)
+    #[arg(long = "skip-download")]
+    pub skip_download: bool,
 
     /// Simulate, quiet but print URL
     #[arg(long = "get-url")]
@@ -54,9 +62,9 @@ pub struct Args {
     #[arg(long = "get-filename")]
     pub get_filename: bool,
 
-    /// Print given template string (e.g. "%(title)s") instead of downloading
-    #[arg(long = "print", value_name = "TEMPLATE")]
-    pub print_template: Option<String>,
+    /// Print given template or field (e.g. `"%(title)s"`, `"after_move:filepath"`)
+    #[arg(long = "print", value_name = "TEMPLATE", action = ArgAction::Append)]
+    pub print_templates: Vec<String>,
 
     /// Output filename template
     #[arg(
@@ -97,6 +105,10 @@ pub struct Args {
     /// Maximum download rate in bytes per second (e.g. 50K, 4.2M)
     #[arg(short = 'r', long = "limit-rate")]
     pub limit_rate: Option<String>,
+
+    /// Do not download any videos larger than SIZE (e.g. 50K, 44.6M)
+    #[arg(long = "max-filesize", value_name = "SIZE")]
+    pub max_filesize: Option<String>,
 
     /// Number of retries for HTTP downloads
     #[arg(short = 'R', long = "retries", default_value_t = 10)]
@@ -182,6 +194,10 @@ pub struct Args {
     #[arg(long = "ffmpeg-location")]
     pub ffmpeg_location: Option<PathBuf>,
 
+    /// Give extra arguments to postprocessor (e.g. `"ffmpeg:-threads 4"`)
+    #[arg(long = "postprocessor-args", visible_alias = "ppa", value_name = "ARGS", action = ArgAction::Append)]
+    pub postprocessor_arguments: Vec<String>,
+
     /// Write video metadata to a .info.json file
     #[arg(long = "write-info-json")]
     pub write_info_json: bool,
@@ -206,6 +222,10 @@ pub struct Args {
     #[arg(short = 'I', long = "playlist-items", value_name = "ITEM_SPEC")]
     pub playlist_items: Option<String>,
 
+    /// Playlist video to end at (1-based index)
+    #[arg(long = "playlist-end", value_name = "NUMBER")]
+    pub playlist_end: Option<usize>,
+
     /// Download only the video if the URL refers to a video and a playlist
     #[arg(long = "no-playlist")]
     pub no_playlist: bool,
@@ -217,6 +237,18 @@ pub struct Args {
     /// Abort after downloading NUMBER files
     #[arg(long = "max-downloads", value_name = "NUMBER")]
     pub max_downloads: Option<usize>,
+
+    /// Continue on download/extraction errors in playlists or batches
+    #[arg(short = 'i', long = "ignore-errors")]
+    pub ignore_errors: bool,
+
+    /// Do not read configuration files (compatibility no-op)
+    #[arg(long = "ignore-config", visible_alias = "no-config")]
+    pub ignore_config: bool,
+
+    /// Suppress non-fatal warnings
+    #[arg(long = "no-warnings")]
+    pub no_warnings: bool,
 
     /// JavaScript challenge solver runtime (auto, embedded, node, deno, none)
     #[arg(long = "js-runtime", default_value = "auto", value_name = "RUNTIME")]

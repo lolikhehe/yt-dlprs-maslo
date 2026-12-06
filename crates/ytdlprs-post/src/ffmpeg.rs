@@ -156,12 +156,34 @@ impl Ffmpeg {
         audio_path: &Path,
         output_path: &Path,
     ) -> Result<(), PostError> {
-        let args = Self::build_merge_args(video_path, audio_path, output_path);
+        self.merge_streams_with_args(video_path, audio_path, output_path, &[])
+            .await
+    }
+
+    pub async fn merge_streams_with_args(
+        &self,
+        video_path: &Path,
+        audio_path: &Path,
+        output_path: &Path,
+        extra_args: &[String],
+    ) -> Result<(), PostError> {
+        let mut args = Self::build_merge_args(video_path, audio_path, output_path);
+        insert_extra_before_output(&mut args, extra_args);
         self.run(args).await
     }
 
     pub async fn remux(&self, input_path: &Path, output_path: &Path) -> Result<(), PostError> {
-        let args = Self::build_remux_args(input_path, output_path);
+        self.remux_with_args(input_path, output_path, &[]).await
+    }
+
+    pub async fn remux_with_args(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        extra_args: &[String],
+    ) -> Result<(), PostError> {
+        let mut args = Self::build_remux_args(input_path, output_path);
+        insert_extra_before_output(&mut args, extra_args);
         self.run(args).await
     }
 
@@ -172,7 +194,20 @@ impl Ffmpeg {
         codec: &str,
         quality: &str,
     ) -> Result<(), PostError> {
-        let args = Self::build_extract_audio_args(input_path, output_path, codec, quality);
+        self.extract_audio_with_args(input_path, output_path, codec, quality, &[])
+            .await
+    }
+
+    pub async fn extract_audio_with_args(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        codec: &str,
+        quality: &str,
+        extra_args: &[String],
+    ) -> Result<(), PostError> {
+        let mut args = Self::build_extract_audio_args(input_path, output_path, codec, quality);
+        insert_extra_before_output(&mut args, extra_args);
         self.run(args).await
     }
 
@@ -188,6 +223,15 @@ impl Ffmpeg {
         }
         Ok(())
     }
+}
+
+fn insert_extra_before_output(args: &mut Vec<OsString>, extra: &[String]) {
+    if extra.is_empty() || args.is_empty() {
+        return;
+    }
+    let out_pos = args.len() - 1;
+    let extra_os: Vec<OsString> = extra.iter().map(OsString::from).collect();
+    args.splice(out_pos..out_pos, extra_os);
 }
 
 fn map_aac_bitrate(quality: &str) -> &str {

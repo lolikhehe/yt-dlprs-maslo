@@ -92,6 +92,7 @@ fn cli_list_extractors_prints_all_registered() {
             "instagram",
             "twitter",
             "dailymotion",
+            "bandcamp",
             "generic"
         ]
     );
@@ -108,6 +109,14 @@ fn cli_help_exposes_phase3_auth_flags() {
         "--netrc",
         "--username",
         "--password",
+        "--dump-single-json",
+        "--skip-download",
+        "--playlist-end",
+        "--ignore-errors",
+        "--ignore-config",
+        "--no-warnings",
+        "--max-filesize",
+        "--postprocessor-args",
     ] {
         assert!(stdout.contains(flag), "missing {flag} in --help output");
     }
@@ -175,4 +184,76 @@ async fn cli_list_formats_dump_json_and_download() {
     );
     let downloaded_path = tmp.path().join("E2E Sample Video.mp4");
     assert_eq!(std::fs::read(&downloaded_path).unwrap(), payload);
+
+    // 4. Absolute -o path + --print after_move:filepath downloads & prints final path
+    let tmp_abs = TempDir::new().unwrap();
+    let abs_template = tmp_abs.path().join("audio.%(ext)s");
+    let out_print = tokio::task::spawn_blocking({
+        let url = page_url.clone();
+        let tpl = abs_template.to_string_lossy().into_owned();
+        move || {
+            Command::new(bin)
+                .args([
+                    "--ignore-config",
+                    "--no-warnings",
+                    "--no-progress",
+                    "--write-info-json",
+                    "-o",
+                    &tpl,
+                    "--print",
+                    "after_move:filepath",
+                    "--",
+                    &url,
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_print.status.success(),
+        "print+download failed: {}",
+        String::from_utf8_lossy(&out_print.stderr)
+    );
+    let printed = String::from_utf8_lossy(&out_print.stdout)
+        .lines()
+        .last()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let expected_audio = tmp_abs.path().join("audio.mp4");
+    assert_eq!(std::path::Path::new(&printed), expected_audio);
+    assert_eq!(std::fs::read(&expected_audio).unwrap(), payload);
+    assert!(tmp_abs.path().join("audio.info.json").is_file());
+
+    // 5. --max-filesize rejects oversized file cleanly
+    let tmp_lim = TempDir::new().unwrap();
+    let out_lim = tokio::task::spawn_blocking({
+        let url = page_url.clone();
+        let dir = tmp_lim.path().to_path_buf();
+        move || {
+            Command::new(bin)
+                .args([
+                    "--no-progress",
+                    "--max-filesize",
+                    "10",
+                    "-P",
+                    dir.to_str().unwrap(),
+                    "-o",
+                    "too_big.%(ext)s",
+                    &url,
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!out_lim.status.success());
+    let stderr_lim = String::from_utf8_lossy(&out_lim.stderr).to_ascii_lowercase();
+    assert!(
+        stderr_lim.contains("max-filesize") || stderr_lim.contains("file is larger"),
+        "unexpected stderr: {stderr_lim}"
+    );
 }
