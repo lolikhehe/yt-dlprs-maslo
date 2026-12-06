@@ -1,0 +1,84 @@
+name: CI and Notify MasloMusicBot
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore:
+      - "**.md"
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Build & Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Release build (locked)
+        run: cargo build --release --locked --bin ytdlprs
+
+  notify-maslo-bot:
+    name: Dispatch update to MasloMusicBot
+    needs: ci
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger repository_dispatch in lolikhehe/MasloMusicBot
+        env:
+          BOT_DISPATCH_TOKEN: ${{ secrets.BOT_DISPATCH_TOKEN }}
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_REF: ${{ github.ref_name }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$BOT_DISPATCH_TOKEN" ]; then
+            echo "::notice::BOT_DISPATCH_TOKEN secret is not set; skipping instant repository_dispatch to lolikhehe/MasloMusicBot (daily cron in MasloMusicBot will still sync this revision)."
+            exit 0
+          fi
+
+          payload=$(jq -n \
+            --arg sha "$SOURCE_SHA" \
+            --arg ref "$SOURCE_REF" \
+            --arg repo "$SOURCE_REPO" \
+            '{event_type: "ytdlprs-updated", client_payload: {sha: $sha, ref: $ref, source_repo: $repo}}')
+
+          http_code=$(curl -sS -o /tmp/dispatch_resp.txt -w '%{http_code}' \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${BOT_DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -d "$payload" \
+            "https://api.github.com/repos/lolikhehe/MasloMusicBot/dispatches")
+
+          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+            echo "::error::repository_dispatch failed with HTTP ${http_code}: $(cat /tmp/dispatch_resp.txt)"
+            exit 1
+          fi
+
+          echo "Dispatched ytdlprs-updated (${SOURCE_SHA}) to lolikhehe/MasloMusicBot (HTTP ${http_code})."
