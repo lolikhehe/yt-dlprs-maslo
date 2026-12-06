@@ -193,8 +193,7 @@ impl SqliteDb {
         })?;
         let columns = create_sql
             .as_deref()
-            .map(parse_create_table_columns)
-            .unwrap_or_default();
+            .map_or_default(parse_create_table_columns);
         Ok((root, columns))
     }
 
