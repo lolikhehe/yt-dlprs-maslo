@@ -5,19 +5,22 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use ytdlprs_core::{
-    DownloadArchive, DownloadSelection, FormatSortSpec, MediaInfo, OutputTemplate, select_formats,
-    sort_formats,
+    DownloadArchive, DownloadSelection, FormatSortSpec, MediaInfo, OutputTemplate, PlaylistItems,
+    select_formats, sort_formats,
 };
 use ytdlprs_download::{DownloadConfig, DownloadEngine, DownloadOutcome};
-use ytdlprs_extract::{ExtractOptions, ExtractResult, ExtractorRegistry};
+use ytdlprs_extract::{
+    CompositeJsSolver, ExtractOptions, ExtractResult, ExtractorRegistry, JsRuntimeMode,
+};
 use ytdlprs_http::{DEFAULT_USER_AGENT, HttpClient, HttpClientConfig, RetryPolicy};
-use ytdlprs_post::Ffmpeg;
+use ytdlprs_post::{Ffmpeg, native_mux_if_supported};
 
 use crate::cli::Args;
 use crate::output::{make_progress_callback, parse_rate, print_format_table};
@@ -61,6 +64,29 @@ fn init_tracing(quiet: bool, verbose: bool) {
 }
 
 async fn run(args: Args) -> Result<(), String> {
+    let js_mode = JsRuntimeMode::parse(&args.js_runtime).ok_or_else(|| {
+        format!(
+            "invalid --js-runtime '{}'; expected one of: auto, embedded, node, deno, none",
+            args.js_runtime
+        )
+    })?;
+    let js_solver = Arc::new(CompositeJsSolver::new(js_mode));
+    let registry = ExtractorRegistry::with_js_solver(js_solver);
+
+    if args.list_extractors {
+        for name in registry.list_extractor_names() {
+            println!("{name}");
+        }
+        return Ok(());
+    }
+
+    let playlist_items = args
+        .playlist_items
+        .as_deref()
+        .map(PlaylistItems::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+
     let urls = collect_urls(&args)?;
     if urls.is_empty() {
         return Err("you must provide at least one URL (or --batch-file)".to_owned());
@@ -125,8 +151,11 @@ async fn run(args: Args) -> Result<(), String> {
     };
 
     let engine = DownloadEngine::new(http.clone(), dl_config);
-    let registry = ExtractorRegistry::with_default_extractors();
-    let extract_opts = ExtractOptions::default();
+    let extract_opts = ExtractOptions {
+        playlist_items: args.playlist_items.clone(),
+        no_playlist: args.no_playlist,
+        ..Default::default()
+    };
     let progress_cb = make_progress_callback(args.quiet, args.no_progress, args.progress_json);
 
     let mut archive = args
@@ -144,9 +173,16 @@ async fn run(args: Args) -> Result<(), String> {
         }
     });
 
+    let mut completed_count = 0_usize;
+
     for url in urls {
         if cancel.is_cancelled() {
             return Err("interrupted by user".to_owned());
+        }
+        if let Some(max_dl) = args.max_downloads
+            && completed_count >= max_dl
+        {
+            break;
         }
 
         let extracted = registry
@@ -169,15 +205,56 @@ async fn run(args: Args) -> Result<(), String> {
                     &cancel,
                 )
                 .await?;
+                completed_count += 1;
             }
             ExtractResult::Playlist(pl) => {
+                let selected_entries: Vec<_> = if let Some(ref pi) = playlist_items {
+                    pi.select_indices(pl.entries.len())
+                        .into_iter()
+                        .filter_map(|idx| pl.entries.get(idx).cloned())
+                        .collect()
+                } else {
+                    pl.entries
+                };
+
                 if !args.quiet {
-                    eprintln!("[playlist] {}: {} entries", pl.title, pl.entries.len());
+                    eprintln!(
+                        "[playlist] {}: {} entries (selected {})",
+                        pl.title,
+                        selected_entries.len(),
+                        selected_entries.len()
+                    );
                 }
-                for entry in pl.entries {
+
+                for entry in selected_entries {
                     if cancel.is_cancelled() {
                         return Err("interrupted by user".to_owned());
                     }
+                    if let Some(max_dl) = args.max_downloads
+                        && completed_count >= max_dl
+                    {
+                        break;
+                    }
+
+                    if args.flat_playlist {
+                        if args.dump_json {
+                            let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+                            println!("{line}");
+                        } else if args.get_url {
+                            println!("{}", entry.url);
+                        } else if args.get_title {
+                            println!("{}", entry.title.as_deref().unwrap_or(&entry.id));
+                        } else {
+                            println!(
+                                "{} ({})",
+                                entry.title.as_deref().unwrap_or(&entry.id),
+                                entry.url
+                            );
+                        }
+                        completed_count += 1;
+                        continue;
+                    }
+
                     let item = registry
                         .extract_url(&entry.url, &http, &extract_opts, &cancel)
                         .await
@@ -196,6 +273,7 @@ async fn run(args: Args) -> Result<(), String> {
                             &cancel,
                         )
                         .await?;
+                        completed_count += 1;
                     }
                 }
             }
@@ -247,14 +325,15 @@ async fn process_video(
         println!("{}", info.title);
     }
 
+    let use_native_mux = !args.no_pure_rust_mux;
     let selector_str = if let Some(explicit) = &args.format {
         explicit.as_str()
-    } else if ffmpeg.is_some() {
-        "bv*+ba/b"
+    } else if ffmpeg.is_some() || use_native_mux {
+        "bv*[ext=mp4]+ba[ext=m4a]/bv*[ext=webm]+ba[ext=webm]/b/bv*+ba"
     } else {
         if !args.quiet && !args.simulate && !args.get_url && !args.get_title && !args.get_filename {
             eprintln!(
-                "WARNING: ffmpeg not found; falling back to single-file best format (install ffmpeg for merged 1080p+)"
+                "WARNING: ffmpeg not found and pure-Rust mux disabled; falling back to single-file best format"
             );
         }
         "b/bv*+ba"
@@ -328,12 +407,28 @@ async fn process_video(
                 final_path,
                 ..
             } => {
-                let ff = ffmpeg.ok_or_else(|| {
-                    "merging separate video and audio formats requires ffmpeg (install ffmpeg or pass --ffmpeg-location)".to_owned()
-                })?;
-                ff.merge_streams(&video_path, &audio_path, &final_path)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let muxed_natively = if args.no_pure_rust_mux {
+                    false
+                } else {
+                    native_mux_if_supported(&video_path, &audio_path, &final_path)
+                        .await
+                        .map_err(|e| e.to_string())?
+                };
+                if muxed_natively {
+                    if !args.quiet && !args.progress_json {
+                        eprintln!(
+                            "[mux] Pure-Rust container merge -> {}",
+                            final_path.display()
+                        );
+                    }
+                } else {
+                    let ff = ffmpeg.ok_or_else(|| {
+                        "merging these separate video and audio formats requires ffmpeg (install ffmpeg or pass --ffmpeg-location)".to_owned()
+                    })?;
+                    ff.merge_streams(&video_path, &audio_path, &final_path)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
                 let _ = tokio::fs::remove_file(&video_path).await;
                 let _ = tokio::fs::remove_file(&audio_path).await;
                 final_path

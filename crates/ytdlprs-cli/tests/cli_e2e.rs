@@ -65,6 +65,34 @@ fn cli_version_succeeds() {
     assert!(stdout.contains("ytdlprs"));
 }
 
+#[test]
+fn cli_list_extractors_prints_all_registered() {
+    let bin = env!("CARGO_BIN_EXE_ytdlprs");
+    let out = Command::new(bin).arg("--list-extractors").output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let names: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "youtube",
+            "vimeo",
+            "twitch",
+            "soundcloud",
+            "reddit",
+            "generic"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn cli_list_formats_dump_json_and_download() {
     let payload = b"FAKE_MP4_HEADER_AND_STREAM_PAYLOAD_1234567890".to_vec();

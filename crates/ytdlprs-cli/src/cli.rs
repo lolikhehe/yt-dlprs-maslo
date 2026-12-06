@@ -182,6 +182,34 @@ pub struct Args {
     #[arg(long = "sub-langs", default_value = "en")]
     pub sub_langs: String,
 
+    /// List all built-in extractors and exit
+    #[arg(long = "list-extractors")]
+    pub list_extractors: bool,
+
+    /// Comma-separated playlist item indices/slices (e.g. "1,3,5-10", "2:8:2", "-2:")
+    #[arg(short = 'I', long = "playlist-items", value_name = "ITEM_SPEC")]
+    pub playlist_items: Option<String>,
+
+    /// Download only the video if the URL refers to a video and a playlist
+    #[arg(long = "no-playlist")]
+    pub no_playlist: bool,
+
+    /// Do not extract the videos of a playlist, only list them
+    #[arg(long = "flat-playlist")]
+    pub flat_playlist: bool,
+
+    /// Abort after downloading NUMBER files
+    #[arg(long = "max-downloads", value_name = "NUMBER")]
+    pub max_downloads: Option<usize>,
+
+    /// JavaScript challenge solver runtime (auto, embedded, node, deno, none)
+    #[arg(long = "js-runtime", default_value = "auto", value_name = "RUNTIME")]
+    pub js_runtime: String,
+
+    /// Disable built-in pure-Rust MP4/WebM muxer and always require ffmpeg for merges
+    #[arg(long = "no-pure-rust-mux")]
+    pub no_pure_rust_mux: bool,
+
     /// Activate quiet mode
     #[arg(short = 'q', long = "quiet")]
     pub quiet: bool,
