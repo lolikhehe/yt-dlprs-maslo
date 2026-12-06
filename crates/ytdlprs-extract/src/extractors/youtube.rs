@@ -49,6 +49,18 @@ const CLIENT_SPECS: &[InnerTubeClientSpec] = &[
         android_sdk: Some(32),
     },
     InnerTubeClientSpec {
+        key: "ios",
+        client_name: "IOS",
+        client_version: "20.10.4",
+        client_id: "5",
+        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        device_make: Some("Apple"),
+        device_model: Some("iPhone16,2"),
+        os_name: Some("iPhone"),
+        os_version: Some("18.3.2.22D82"),
+        android_sdk: None,
+    },
+    InnerTubeClientSpec {
         key: "android",
         client_name: "ANDROID",
         client_version: "20.10.38",
@@ -59,18 +71,6 @@ const CLIENT_SPECS: &[InnerTubeClientSpec] = &[
         os_name: Some("Android"),
         os_version: Some("11"),
         android_sdk: Some(30),
-    },
-    InnerTubeClientSpec {
-        key: "ios",
-        client_name: "IOS",
-        client_version: "21.26.4",
-        client_id: "5",
-        user_agent: "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        device_make: Some("Apple"),
-        device_model: Some("iPhone16,2"),
-        os_name: Some("iPhone"),
-        os_version: Some("18.3.2.22D82"),
-        android_sdk: None,
     },
     InnerTubeClientSpec {
         key: "tv",
@@ -97,6 +97,16 @@ const CLIENT_SPECS: &[InnerTubeClientSpec] = &[
         android_sdk: None,
     },
 ];
+
+pub const DEFAULT_FALLBACK_CLIENT_KEYS: &[&str] = &["android_vr", "ios", "android", "tv", "web"];
+
+#[must_use]
+pub fn client_user_agent_for_key(key: &str) -> Option<&'static str> {
+    CLIENT_SPECS
+        .iter()
+        .find(|spec| spec.key.eq_ignore_ascii_case(key))
+        .map(|spec| spec.user_agent)
+}
 
 #[derive(Debug, Default)]
 pub struct YouTubeExtractor;
@@ -177,12 +187,23 @@ impl Extractor for YouTubeExtractor {
             let mut last_reason: Option<String> = None;
             let mut cached_watch_html: Option<String> = None;
 
+            let visitor_data = fetch_or_cached_visitor_data(http, options, cancel).await;
+
             for spec in client_order {
                 if cancel.is_cancelled() {
                     return Err(ExtractError::Cancelled);
                 }
 
-                match fetch_innertube_player(&video_id, spec, http, options, cancel).await {
+                match fetch_innertube_player(
+                    &video_id,
+                    spec,
+                    visitor_data.as_deref(),
+                    http,
+                    options,
+                    cancel,
+                )
+                .await
+                {
                     Ok(resp) => {
                         match parse_player_response(
                             &video_id,
@@ -278,7 +299,7 @@ impl Extractor for YouTubeExtractor {
                 {
                     return Ok(ExtractResult::Video(Box::new(info)));
                 }
-                if best_info.is_none() {
+                if best_info.is_none() && info.formats.iter().any(|f| !f.url.is_empty()) {
                     best_info = Some(info);
                 }
             }
@@ -295,9 +316,121 @@ impl Extractor for YouTubeExtractor {
     }
 }
 
+const VISITOR_DATA_TTL: Duration = Duration::from_mins(30);
+
+fn visitor_data_cache() -> &'static tokio::sync::RwLock<Option<(Instant, String)>> {
+    static CACHE: OnceLock<tokio::sync::RwLock<Option<(Instant, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+async fn fetch_or_cached_visitor_data(
+    http: &HttpClient,
+    options: &ExtractOptions,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    if let Some(explicit) = options
+        .youtube_visitor_data
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_owned());
+    }
+    {
+        let guard = visitor_data_cache().read().await;
+        if let Some((ts, vd)) = guard.as_ref()
+            && ts.elapsed() < VISITOR_DATA_TTL
+        {
+            return Some(vd.clone());
+        }
+    }
+
+    let mut resolved = None;
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20260708.00.00"
+            }
+        }
+    });
+    if let Ok(resp) = http
+        .post_json::<_, Value>(
+            "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+            &body,
+            &options.extra_headers,
+            cancel,
+        )
+        .await
+    {
+        resolved = resp
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+
+    if resolved.is_none()
+        && let Ok(text) = http
+            .get_text(
+                "https://www.youtube.com/sw.js_data",
+                &options.extra_headers,
+                cancel,
+            )
+            .await
+    {
+        static SW_VISITOR_RE: OnceLock<Regex> = OnceLock::new();
+        let re = SW_VISITOR_RE.get_or_init(|| {
+            Regex::new(r#""(Cg[A-Za-z0-9_%-]{15,})""#).expect("valid visitorData regex")
+        });
+        resolved = re
+            .captures(&text)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_owned());
+    }
+
+    if let Some(ref vd) = resolved {
+        let mut guard = visitor_data_cache().write().await;
+        *guard = Some((Instant::now(), vd.clone()));
+    }
+    resolved
+}
+
+#[must_use]
+pub fn resolve_po_token_for_client<'a>(
+    spec_raw: Option<&'a str>,
+    client_key: &str,
+) -> Option<&'a str> {
+    let raw = spec_raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    for part in raw.split([',', ';']) {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((target, token)) = entry.split_once('+') {
+            let target_base = target.trim().split('.').next().unwrap_or("").trim();
+            let token = token.trim();
+            if !token.is_empty()
+                && (target_base.eq_ignore_ascii_case(client_key)
+                    || target_base.eq_ignore_ascii_case("all"))
+            {
+                return Some(token);
+            }
+        } else {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 async fn fetch_innertube_player(
     video_id: &str,
     spec: &InnerTubeClientSpec,
+    visitor_data: Option<&str>,
     http: &HttpClient,
     options: &ExtractOptions,
     cancel: &CancellationToken,
@@ -309,6 +442,9 @@ async fn fetch_innertube_player(
     client_obj.insert("clientVersion".into(), json!(spec.client_version));
     client_obj.insert("hl".into(), json!("en"));
     client_obj.insert("gl".into(), json!("US"));
+    if let Some(vd) = visitor_data {
+        client_obj.insert("visitorData".into(), json!(vd));
+    }
     if let Some(make) = spec.device_make {
         client_obj.insert("deviceMake".into(), json!(make));
     }
@@ -325,14 +461,25 @@ async fn fetch_innertube_player(
         client_obj.insert("androidSdkVersion".into(), json!(sdk));
     }
 
-    let body = json!({
-        "videoId": video_id,
-        "context": {
+    let mut body = serde_json::Map::new();
+    body.insert("videoId".into(), json!(video_id));
+    body.insert(
+        "context".into(),
+        json!({
             "client": Value::Object(client_obj),
-        },
-        "contentCheckOk": true,
-        "racyCheckOk": true,
-    });
+        }),
+    );
+    body.insert("contentCheckOk".into(), json!(true));
+    body.insert("racyCheckOk".into(), json!(true));
+    if let Some(po_token) =
+        resolve_po_token_for_client(options.youtube_po_token.as_deref(), spec.key)
+    {
+        body.insert(
+            "serviceIntegrityDimensions".into(),
+            json!({ "poToken": po_token }),
+        );
+    }
+    let body = Value::Object(body);
 
     let mut headers = options.extra_headers.clone();
     headers.insert("User-Agent".into(), spec.user_agent.to_owned());
@@ -342,10 +489,14 @@ async fn fetch_innertube_player(
         spec.client_version.to_owned(),
     );
     headers.insert("Origin".into(), "https://www.youtube.com".to_owned());
+    if let Some(vd) = visitor_data {
+        headers.insert("X-Goog-Visitor-Id".into(), vd.to_owned());
+    }
 
-    if let Some(sapisid) = http
-        .cookie_value("https://www.youtube.com", "SAPISID")
-        .or_else(|| http.cookie_value("https://www.youtube.com", "__Secure-3PAPISID"))
+    if matches!(spec.key, "tv" | "web")
+        && let Some(sapisid) = http
+            .cookie_value("https://www.youtube.com", "SAPISID")
+            .or_else(|| http.cookie_value("https://www.youtube.com", "__Secure-3PAPISID"))
     {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1813,5 +1964,26 @@ mod tests {
         assert_eq!(pl.entries[0].id, "fOT0BUpITw8");
         assert_eq!(pl.entries[0].title.as_deref(), Some("Song Name"));
         assert_eq!(pl.entries[0].duration, Some(235.0));
+    }
+
+    #[test]
+    fn resolves_po_token_per_client_and_globally() {
+        assert_eq!(
+            resolve_po_token_for_client(Some("ios+tok_ios,android_vr.gvs+tok_vr"), "ios"),
+            Some("tok_ios")
+        );
+        assert_eq!(
+            resolve_po_token_for_client(Some("ios+tok_ios,android_vr.gvs+tok_vr"), "android_vr"),
+            Some("tok_vr")
+        );
+        assert_eq!(
+            resolve_po_token_for_client(Some("ios+tok_ios"), "web"),
+            None
+        );
+        assert_eq!(
+            resolve_po_token_for_client(Some("raw_global_token"), "android_vr"),
+            Some("raw_global_token")
+        );
+        assert!(client_user_agent_for_key("ios").is_some_and(|ua| ua.contains("20.10.4")));
     }
 }

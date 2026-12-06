@@ -17,6 +17,8 @@ pub struct ExtractOptions {
     pub skip_dash_manifest: bool,
     pub skip_hls_manifest: bool,
     pub youtube_clients: Vec<String>,
+    pub youtube_po_token: Option<String>,
+    pub youtube_visitor_data: Option<String>,
     pub extra_headers: BTreeMap<String, String>,
 }
 

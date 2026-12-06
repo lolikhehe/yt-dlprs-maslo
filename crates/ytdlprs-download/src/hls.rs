@@ -44,6 +44,16 @@ pub async fn download_hls(
             "HLS media playlist has 0 segments".into(),
         ));
     }
+    for seg in &media_playlist.segments {
+        if let Some(key) = &seg.key
+            && matches!(key.method, HlsKeyMethod::SampleAes | HlsKeyMethod::Other(_))
+        {
+            return Err(DownloadError::Unsupported(format!(
+                "unsupported HLS encryption method: {:?}",
+                key.method
+            )));
+        }
+    }
 
     let total_segments = media_playlist.segments.len();
     let progress = Arc::new(ProgressState::new(

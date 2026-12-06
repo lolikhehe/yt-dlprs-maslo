@@ -545,6 +545,15 @@ fn parse_sound_object(
         .pointer("/media/transcodings")
         .and_then(Value::as_array)
     {
+        let has_unencrypted = transcodings.iter().any(|tr| {
+            let proto_raw = tr
+                .pointer("/format/protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("progressive");
+            let url = tr.get("url").and_then(Value::as_str).unwrap_or("");
+            !proto_raw.contains("encrypted") && !url.contains("encrypted-hls")
+        });
+
         for (idx, tr) in transcodings.iter().enumerate() {
             let Some(raw_url) = tr.get("url").and_then(Value::as_str) else {
                 continue;
@@ -554,6 +563,11 @@ fn parse_sound_object(
                 .pointer("/format/protocol")
                 .and_then(Value::as_str)
                 .unwrap_or("progressive");
+            if has_unencrypted
+                && (proto_raw.contains("encrypted") || raw_url.contains("encrypted-hls"))
+            {
+                continue;
+            }
             let mime = tr
                 .pointer("/format/mime_type")
                 .and_then(Value::as_str)
@@ -823,5 +837,45 @@ mod tests {
             extract_client_id(js).as_deref(),
             Some("EIaYzZALUWVfppZ7Y5MXb70vtNM4b2D3")
         );
+    }
+
+    #[test]
+    fn skips_encrypted_hls_when_unencrypted_transcoding_exists() {
+        let hydration = serde_json::json!([
+            {
+                "hydratable": "sound",
+                "data": {
+                    "id": 12345,
+                    "title": "Test Track",
+                    "media": {
+                        "transcodings": [
+                            {
+                                "url": "https://api-v2.soundcloud.com/media/soundcloud:tracks:12345/enc/encrypted-hls",
+                                "preset": "aac_160k",
+                                "format": { "protocol": "encrypted-hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" }
+                            },
+                            {
+                                "url": "https://api-v2.soundcloud.com/media/soundcloud:tracks:12345/prog/progressive",
+                                "preset": "mp3_1_0",
+                                "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
+                            }
+                        ]
+                    }
+                }
+            }
+        ]);
+        let res = parse_sc_hydration(
+            "https://soundcloud.com/artist/test",
+            &hydration,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        match res {
+            ExtractResult::Video(info) => {
+                assert_eq!(info.formats.len(), 1);
+                assert_eq!(info.formats[0].ext, "mp3");
+            }
+            ExtractResult::Playlist(_) => panic!("expected Video"),
+        }
     }
 }

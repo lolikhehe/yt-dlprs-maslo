@@ -238,11 +238,12 @@ async fn run_async(
     };
 
     let engine = DownloadEngine::new(http.clone(), dl_config);
-    let extract_opts = ExtractOptions {
+    let mut extract_opts = ExtractOptions {
         playlist_items: args.playlist_items.clone(),
         no_playlist: args.no_playlist,
         ..Default::default()
     };
+    apply_extractor_args(&args.extractor_overrides, &mut extract_opts);
     let progress_cb = make_progress_callback(args.quiet, args.no_progress, args.progress_json);
 
     let mut archive = match args.download_archive.clone() {
@@ -487,6 +488,7 @@ async fn run_video_with_youtube_403_fallback(
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let is_youtube = info.extractor == "youtube";
+    let initial_ua = info.http_headers.get("User-Agent").cloned();
     let first_res = process_video(
         info,
         args,
@@ -510,34 +512,51 @@ async fn run_video_with_youtube_403_fallback(
                 && extract_opts.youtube_clients.is_empty()
                 && err.contains("HTTP status 403") =>
         {
-            if !args.quiet && !args.no_warnings {
-                eprintln!("WARNING: YouTube CDN returned 403; retrying with fallback client");
-            }
-            let mut fallback_opts = extract_opts.clone();
-            fallback_opts.youtube_clients =
-                vec!["android".into(), "ios".into(), "tv".into(), "web".into()];
-            let retry_res = registry
-                .extract_url(url, http, &fallback_opts, cancel)
+            let mut last_err = err;
+            for &client_key in ytdlprs_extract::extractors::youtube::DEFAULT_FALLBACK_CLIENT_KEYS {
+                if ytdlprs_extract::extractors::youtube::client_user_agent_for_key(client_key)
+                    .is_some_and(|ua| initial_ua.as_deref() == Some(ua))
+                {
+                    continue;
+                }
+                if !args.quiet && !args.no_warnings {
+                    eprintln!(
+                        "WARNING: YouTube CDN returned 403; retrying with fallback client '{client_key}'"
+                    );
+                }
+                let mut fallback_opts = extract_opts.clone();
+                fallback_opts.youtube_clients = vec![client_key.to_owned()];
+                let Ok(ExtractResult::Video(fallback_info)) = registry
+                    .extract_url(url, http, &fallback_opts, cancel)
+                    .await
+                else {
+                    continue;
+                };
+                match process_video(
+                    *fallback_info,
+                    args,
+                    ffmpeg,
+                    ffmpeg_extra_args,
+                    sort_spec,
+                    template,
+                    compiled_prints,
+                    http,
+                    engine,
+                    progress_cb,
+                    archive,
+                    cancel,
+                )
                 .await
-                .map_err(|e| e.to_string())?;
-            let ExtractResult::Video(fallback_info) = retry_res else {
-                return Err(err);
-            };
-            process_video(
-                *fallback_info,
-                args,
-                ffmpeg,
-                ffmpeg_extra_args,
-                sort_spec,
-                template,
-                compiled_prints,
-                http,
-                engine,
-                progress_cb,
-                archive,
-                cancel,
-            )
-            .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(next_err) if next_err.contains("HTTP status 403") => {
+                        last_err = next_err;
+                    }
+                    Err(next_err) if next_err.contains("no matching format found") => {}
+                    Err(next_err) => return Err(next_err),
+                }
+            }
+            Err(last_err)
         }
         Err(err) => Err(err),
     }
@@ -627,18 +646,9 @@ async fn process_video(
         }
     }
 
-    for selection in selections {
-        let target_ext = resolve_output_ext(&selection, args);
-        let rel_path = template.render(
-            &info,
-            Some(&target_ext),
-            args.restrict_filenames,
-            args.windows_filenames,
-        );
-        let dest_path = match &args.paths {
-            Some(base) => base.join(&rel_path),
-            None => rel_path,
-        };
+    for mut selection in selections {
+        let mut target_ext = resolve_output_ext(&selection, args);
+        let mut dest_path = render_dest_path(&info, &target_ext, args, template);
 
         if args.get_filename {
             println!("{}", dest_path.display());
@@ -649,30 +659,61 @@ async fn process_video(
             continue;
         }
 
-        if let Some(limit) = engine.config().max_filesize {
-            let known_total = match &selection {
-                DownloadSelection::Single(f) => f.effective_filesize(),
-                DownloadSelection::Merge { video, audio } => video
-                    .effective_filesize()
-                    .and_then(|v| audio.effective_filesize().map(|a| v + a)),
-            };
-            if let Some(actual) = known_total
-                && actual > limit
-            {
-                return Err(format!(
-                    "file is larger than max-filesize ({actual} bytes > {limit} bytes)"
-                ));
+        let outcome = loop {
+            if let Some(limit) = engine.config().max_filesize {
+                let known_total = match &selection {
+                    DownloadSelection::Single(f) => f.effective_filesize(),
+                    DownloadSelection::Merge { video, audio } => video
+                        .effective_filesize()
+                        .and_then(|v| audio.effective_filesize().map(|a| v + a)),
+                };
+                if let Some(actual) = known_total
+                    && actual > limit
+                {
+                    return Err(format!(
+                        "file is larger than max-filesize ({actual} bytes > {limit} bytes)"
+                    ));
+                }
             }
-        }
 
-        if !args.quiet && !args.progress_json {
-            eprintln!("[download] Destination: {}", dest_path.display());
-        }
+            if !args.quiet && !args.progress_json {
+                eprintln!("[download] Destination: {}", dest_path.display());
+            }
 
-        let outcome = engine
-            .download_selection(&selection, &dest_path, progress_cb, cancel)
-            .await
-            .map_err(|e| e.to_string())?;
+            match engine
+                .download_selection(&selection, &dest_path, progress_cb, cancel)
+                .await
+            {
+                Ok(out) => break out,
+                Err(ytdlprs_download::DownloadError::Unsupported(reason)) => {
+                    let failed_ids: Vec<String> = match &selection {
+                        DownloadSelection::Single(f) => vec![f.format_id.clone()],
+                        DownloadSelection::Merge { video, audio } => {
+                            vec![video.format_id.clone(), audio.format_id.clone()]
+                        }
+                    };
+                    info.formats
+                        .retain(|f| !failed_ids.iter().any(|id| id == &f.format_id));
+                    if let Ok(mut alt) = select_formats(&info.formats, selector_str, sort_spec)
+                        && let Some(next_sel) = alt.drain(..).next()
+                    {
+                        if !args.quiet && !args.no_warnings {
+                            let next_id = match &next_sel {
+                                DownloadSelection::Single(f) => f.format_id.as_str(),
+                                DownloadSelection::Merge { audio, .. } => audio.format_id.as_str(),
+                            };
+                            eprintln!("WARNING: {reason}; falling back to format {next_id}");
+                        }
+                        selection = next_sel;
+                        target_ext = resolve_output_ext(&selection, args);
+                        dest_path = render_dest_path(&info, &target_ext, args, template);
+                        continue;
+                    }
+                    return Err(ytdlprs_download::DownloadError::Unsupported(reason).to_string());
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
 
         let mut produced_path = match outcome {
             DownloadOutcome::Single { path, .. } => path,
@@ -948,6 +989,61 @@ fn replace_or_append_ext(path: &Path, new_ext: &str) -> PathBuf {
     parent.join(format!("{stem}.{new_ext}"))
 }
 
+fn render_dest_path(
+    info: &MediaInfo,
+    target_ext: &str,
+    args: &Args,
+    template: &OutputTemplate,
+) -> PathBuf {
+    let rel_path = template.render(
+        info,
+        Some(target_ext),
+        args.restrict_filenames,
+        args.windows_filenames,
+    );
+    match &args.paths {
+        Some(base) => base.join(&rel_path),
+        None => rel_path,
+    }
+}
+
+fn apply_extractor_args(raw_args: &[String], opts: &mut ExtractOptions) {
+    for raw in raw_args {
+        let Some((extractor, rest)) = raw.split_once(':') else {
+            continue;
+        };
+        if !extractor.trim().eq_ignore_ascii_case("youtube") {
+            continue;
+        }
+        for pair in rest.split(';') {
+            let Some((key, val)) = pair.split_once('=') else {
+                continue;
+            };
+            let val = val.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.trim().to_ascii_lowercase().as_str() {
+                "player_client" | "player-client" => {
+                    opts.youtube_clients = val
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                "po_token" | "po-token" => {
+                    opts.youtube_po_token = Some(val.to_owned());
+                }
+                "visitor_data" | "visitor-data" => {
+                    opts.youtube_visitor_data = Some(val.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn resolve_output_ext(selection: &DownloadSelection, args: &Args) -> String {
     if let Some(merge_ext) = &args.merge_output_format
         && matches!(selection, DownloadSelection::Merge { .. })
@@ -976,4 +1072,24 @@ fn collect_urls(args: &Args) -> Result<Vec<String>, String> {
         }
     }
     Ok(urls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_youtube_extractor_args() {
+        let mut opts = ExtractOptions::default();
+        apply_extractor_args(
+            &[
+                "youtube:player_client=ios,android_vr;po_token=ios+tok123;visitor_data=CgTest"
+                    .to_owned(),
+            ],
+            &mut opts,
+        );
+        assert_eq!(opts.youtube_clients, vec!["ios", "android_vr"]);
+        assert_eq!(opts.youtube_po_token.as_deref(), Some("ios+tok123"));
+        assert_eq!(opts.youtube_visitor_data.as_deref(), Some("CgTest"));
+    }
 }

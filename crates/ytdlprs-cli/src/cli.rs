@@ -258,6 +258,10 @@ pub struct Args {
     #[arg(long = "no-pure-rust-mux")]
     pub no_pure_rust_mux: bool,
 
+    /// Pass arguments to extractors (e.g. `"youtube:player_client=ios,android;po_token=..."`)
+    #[arg(long = "extractor-args", value_name = "ARGS", action = ArgAction::Append)]
+    pub extractor_overrides: Vec<String>,
+
     /// Activate quiet mode
     #[arg(short = 'q', long = "quiet")]
     pub quiet: bool,
