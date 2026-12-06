@@ -1,18 +1,23 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::Stream;
+use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE, RETRY_AFTER, USER_AGENT};
 use reqwest::{Client, Proxy, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
-use crate::cookies::load_netscape_cookie_jar;
+use crate::browser_cookies::load_browser_cookies_into_jar;
+use crate::cookies::load_netscape_cookies_into_jar;
 use crate::error::HttpError;
+use crate::netrc::NetrcStore;
 use crate::rate_limit::RateLimiter;
 use crate::retry::{RetryPolicy, retry_async};
 
@@ -27,6 +32,10 @@ pub struct HttpClientConfig {
     pub connect_timeout: Duration,
     pub default_headers: BTreeMap<String, String>,
     pub cookies_file: Option<PathBuf>,
+    pub cookies_from_browser: Option<String>,
+    pub netrc: bool,
+    pub username: Option<String>,
+    pub password: Option<String>,
     pub rate_limit_bytes_per_sec: Option<u64>,
     pub retry_policy: RetryPolicy,
 }
@@ -41,6 +50,10 @@ impl Default for HttpClientConfig {
             connect_timeout: Duration::from_secs(10),
             default_headers: BTreeMap::new(),
             cookies_file: None,
+            cookies_from_browser: None,
+            netrc: false,
+            username: None,
+            password: None,
             rate_limit_bytes_per_sec: None,
             retry_policy: RetryPolicy::default(),
         }
@@ -58,6 +71,9 @@ pub struct HeadInfo {
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     client: Client,
+    cookie_jar: Option<Arc<Jar>>,
+    netrc: Option<NetrcStore>,
+    explicit_auth: Option<(String, String)>,
     rate_limiter: Option<RateLimiter>,
     retry_policy: RetryPolicy,
 }
@@ -102,19 +118,67 @@ impl HttpClient {
             builder = builder.proxy(Proxy::all(proxy_url)?);
         }
 
-        if let Some(cookies_path) = &config.cookies_file {
-            let jar = load_netscape_cookie_jar(cookies_path)?;
-            builder = builder.cookie_provider(jar);
+        let mut cookie_jar: Option<Arc<Jar>> = None;
+        if config.cookies_file.is_some() || config.cookies_from_browser.is_some() {
+            let jar = Arc::new(Jar::default());
+            if let Some(cookies_path) = &config.cookies_file {
+                load_netscape_cookies_into_jar(cookies_path, &jar)?;
+            }
+            if let Some(browser_spec) = &config.cookies_from_browser {
+                load_browser_cookies_into_jar(browser_spec, &jar)?;
+            }
+            builder = builder.cookie_provider(Arc::clone(&jar));
+            cookie_jar = Some(jar);
         }
+
+        let netrc = if config.netrc {
+            NetrcStore::load_default()?
+        } else {
+            None
+        };
+        let explicit_auth = config
+            .username
+            .as_ref()
+            .map(|u| (u.clone(), config.password.clone().unwrap_or_default()));
 
         let client = builder.build()?;
         let rate_limiter = config.rate_limit_bytes_per_sec.map(RateLimiter::new);
 
         Ok(Self {
             client,
+            cookie_jar,
+            netrc,
+            explicit_auth,
             rate_limiter,
             retry_policy: config.retry_policy.clone(),
         })
+    }
+
+    /// Look up a cookie value for `target_url` from the active cookie jar (`--cookies` / `--cookies-from-browser`).
+    #[must_use]
+    pub fn cookie_value(&self, target_url: &str, name: &str) -> Option<String> {
+        let jar = self.cookie_jar.as_ref()?;
+        let url = Url::parse(target_url).ok()?;
+        let hdr = jar.cookies(&url)?;
+        let raw = hdr.to_str().ok()?;
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == name
+            {
+                return Some(v.trim().to_owned());
+            }
+        }
+        None
+    }
+
+    /// Resolve authentication credentials `(username, password)` from explicit flags or `.netrc`.
+    #[must_use]
+    pub fn credentials_for_host(&self, host: &str) -> Option<(&str, &str)> {
+        if let Some((u, p)) = &self.explicit_auth {
+            return Some((u.as_str(), p.as_str()));
+        }
+        self.netrc.as_ref()?.credentials_for(host)
     }
 
     #[must_use]

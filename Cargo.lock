@@ -1020,6 +1020,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3007,7 +3013,9 @@ name = "ytdlprs-extract"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
+ "hex",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "thiserror",
@@ -3023,10 +3031,16 @@ dependencies = [
 name = "ytdlprs-http"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "base64 0.22.1",
  "bytes",
+ "cbc",
  "futures-util",
  "reqwest",
+ "ring",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",

@@ -7,14 +7,28 @@ use url::Url;
 use crate::error::HttpError;
 
 pub fn load_netscape_cookie_jar(path: impl AsRef<Path>) -> Result<Arc<Jar>, HttpError> {
+    let jar = Arc::new(Jar::default());
+    load_netscape_cookies_into_jar(path, &jar)?;
+    Ok(jar)
+}
+
+pub fn load_netscape_cookies_into_jar(
+    path: impl AsRef<Path>,
+    jar: &Arc<Jar>,
+) -> Result<(), HttpError> {
     let content = std::fs::read_to_string(path)?;
-    Ok(parse_netscape_cookies(&content))
+    parse_netscape_cookies_into_jar(&content, jar);
+    Ok(())
 }
 
 #[must_use]
 pub fn parse_netscape_cookies(content: &str) -> Arc<Jar> {
     let jar = Arc::new(Jar::default());
+    parse_netscape_cookies_into_jar(content, &jar);
+    jar
+}
 
+pub fn parse_netscape_cookies_into_jar(content: &str, jar: &Jar) {
     for raw_line in content.lines() {
         let mut line = raw_line.trim();
         if line.is_empty() {
@@ -60,8 +74,6 @@ pub fn parse_netscape_cookies(content: &str) -> Arc<Jar> {
         }
         jar.add_cookie_str(&header_val, &url);
     }
-
-    jar
 }
 
 #[cfg(test)]

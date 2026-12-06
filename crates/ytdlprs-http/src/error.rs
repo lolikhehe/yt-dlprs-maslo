@@ -22,6 +22,9 @@ pub enum HttpError {
     #[error("cookie file error: {0}")]
     CookieIo(#[from] std::io::Error),
 
+    #[error("browser cookie extraction failed: {0}")]
+    BrowserCookies(String),
+
     #[error("request cancelled")]
     Cancelled,
 }
@@ -37,6 +40,7 @@ impl HttpError {
             Self::InvalidUrl(..)
             | Self::InvalidHeader { .. }
             | Self::CookieIo(_)
+            | Self::BrowserCookies(_)
             | Self::Cancelled => false,
         }
     }
